@@ -1,0 +1,17 @@
+node_modules
+dist
+data
+coverage
+.git
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db*
+*.pem
+*.key
+*.bak*
+*.log
+.DS_Store
+.vscode
+.idea

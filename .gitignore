@@ -1,0 +1,33 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+
+# Runtime data, databases & uploads (NEVER commit)
+data/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Backups, logs & OS/editor noise
+*.bak
+*.bak.*
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

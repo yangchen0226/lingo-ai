@@ -1,0 +1,70 @@
+{
+  "name": "lingo-ai",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "description": "Lingo AI (灵果) — Open-Source HTML Prototype Hosting, Interactive Panorama Canvas, AI PRD & Remote MCP Platform",
+  "homepage": "https://lingo.newpm.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yangchen0226/lingo-ai.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yangchen0226/lingo-ai/issues"
+  },
+  "keywords": [
+    "lingo-ai",
+    "prototype",
+    "html-hosting",
+    "prd",
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "claude-code",
+    "cursor",
+    "codex",
+    "product-management"
+  ],
+  "type": "commonjs",
+  "scripts": {
+    "dev:server": "tsx watch server/index.ts",
+    "dev:client": "vite",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:client && npm run build:server",
+    "start": "NODE_ENV=production node dist/server/index.js",
+    "test": "tsx server/test-e2e.ts"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "cheerio": "^1.0.0",
+    "compression": "^1.7.5",
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "htmlparser2": "^10.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.1",
+    "pg": "^8.13.3",
+    "qrcode": "^1.5.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.7",
+    "@types/compression": "^1.7.5",
+    "@types/cookie-parser": "^1.4.8",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^20.17.19",
+    "@types/pg": "^8.11.11",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^5.4.14"
+  }
+}
