@@ -54,7 +54,7 @@ export function prdPrompt(projectName:string, evidence:PrototypeEvidence) {
     `SyncedPins: ${JSON.stringify(evidence.syncedPins.map(pin => [pin.pin_index,pin.page_path,pin.content.slice(0,300)])).slice(0,2800)}`,
     ...evidence.pages.map(page => formatPageEvidence(page, perPageCap))
   ].join('\n\n').slice(0, 32000);
-  return [{role:'system' as const,content:`${skill.instructions}\n${skill.template}\n仅输出完整 Markdown PRD。每章以 ## 中文标题 | English title 开始。每章引用具体页面路径。每章末用独立行 <!-- en --> 引出该章英文规格；保留关键字段、动作与验收条件。已归档批注的原文与决议仅放在独立评审章节。`},{role:'user' as const,content:user}];
+  return [{role:'system' as const,content:`${skill.instructions}\n${skill.template}\n仅输出完整 Markdown PRD。每章以 ## 中文标题 | English title 开始，正文使用高质量中文工程规格（严格引用具体页面路径、字段表、状态机与 Given/When/Then 验收条件）。每章末用独立行 <!-- en --> 附 1-2 句简明英文摘要（不要逐行重复翻译中文长表格，确保整份文档结构完整、不被截断）。已归档批注的原文与决议仅放在独立评审章节。`},{role:'user' as const,content:user}];
 }
 
 export function parsePrdMarkdown(markdown:string, paths:string[]): PrdRule[] {

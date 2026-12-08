@@ -132,7 +132,7 @@ async function attemptCompletion(task:Task, context:UsageContext, clipped:{role:
     if (!settings.max_tokens) return null;
     let endpoint:string, key = '';
     const configuredTokens = candidate?.maxTokens ?? settings.max_tokens;
-    const maxTokens = task === 'prd_generate' ? Math.min(16384,Math.max(8192,configuredTokens)) : configuredTokens;
+    const maxTokens = task === 'prd_generate' ? Math.min(16384,Math.max(12288,configuredTokens)) : configuredTokens;
     if (candidate && (circuits.get(circuitKey)?.until ?? 0)>started) { errorCode='CIRCUIT_OPEN'; return null; }
     if (local) {
       const url = new URL(candidate?.baseUrl ?? settings['local_engine.base_url']);
@@ -150,7 +150,7 @@ async function attemptCompletion(task:Task, context:UsageContext, clipped:{role:
       const day = periodStart(started,timeZone,false);
       const month = periodStart(started,timeZone,true);
       const quota = context.userId ? await getUserEffectiveQuota(context.userId) : null;
-      const projected = estimate + maxTokens;
+      const projected = estimate + (task === 'prd_generate' ? Math.min(maxTokens, 6144) : maxTokens);
       const estimateCost = projected * estimatedMicroCnyPerToken;
       provider = cloudProvider;
       const denial = await db.transaction(async session => {
@@ -171,7 +171,7 @@ async function attemptCompletion(task:Task, context:UsageContext, clipped:{role:
     errorCode = 'UPSTREAM_ERROR';
     const first = new AbortController();
     const timeout = candidate?.timeoutMs ?? (local ? settings['local_engine.timeout_ms'] : settings.timeout_ms);
-    const signal = AbortSignal.any([first.signal, AbortSignal.timeout(task==='prd_generate' ? Math.max(90000,timeout) : timeout), ...(execution.signal ? [execution.signal] : [])]);
+    const signal = AbortSignal.any([first.signal, AbortSignal.timeout(task==='prd_generate' ? Math.max(120000,timeout) : timeout), ...(execution.signal ? [execution.signal] : [])]);
     if (execution.send) firstTimer = setTimeout(() => { errorCode = 'FIRST_TOKEN_TIMEOUT'; first.abort(); }, Math.max(task==='prd_generate' ? 30000 : 1,Number(process.env.AI_FIRST_TOKEN_TIMEOUT_MS) || FIRST_TOKEN_TIMEOUT_MS));
     const body = {model,temperature:candidate?.temperature ?? settings.temperature,top_p:settings.top_p,max_tokens:maxTokens,messages:clipped,...(execution.tools ? {tools:execution.tools} : {}),
       ...(execution.send ? {stream:true} : {}), ...(task === 'pin_analyze' && settings.response_format_json ? {response_format:{type:'json_object'}} : {})};
@@ -198,7 +198,12 @@ async function attemptCompletion(task:Task, context:UsageContext, clipped:{role:
     if (!local) cost = Math.ceil((promptTokens + completionTokens) * estimatedMicroCnyPerToken);
     const compactedTools = toolCalls.filter((call): call is ToolCall => Boolean(call && call.function?.name));
     if (!content.trim() && !thinking.trim() && !compactedTools.length) throw new Error();
-    if (task === 'prd_generate' && (data?.choices?.[0]?.finish_reason === 'length' || !/^##\s+\S/m.test(content))) throw new Error('Incomplete PRD');
+    if (task === 'prd_generate') {
+      const chapterCount = (content.match(/^##\s+\S/gm) || []).length;
+      if (chapterCount === 0 || (data?.choices?.[0]?.finish_reason === 'length' && chapterCount < 3)) {
+        throw new Error('Incomplete PRD');
+      }
+    }
     if (task === 'pin_analyze') {
       const parsed = JSON.parse(content);
       if (!['valid','duplicate','unclear','conflict'].includes(parsed?.verdict)) throw new Error();
