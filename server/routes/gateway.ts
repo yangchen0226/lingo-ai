@@ -2366,6 +2366,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   var prdDrawer = null;
   var prdRules = [];
   var prdTitle = '';
+  var prdMarkdown = {};
   var prdLoaded = false;
 
   function prdText(zh, en) { return lang === 'zh' ? zh : en; }
@@ -2378,6 +2379,10 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     if (!list) return;
     if (!prdLoaded) {
       list.innerHTML = '<div class="prd-empty">' + prdText('加载产品规范中...', 'Loading spec...') + '</div>';
+      return;
+    }
+    if (prdMarkdown[lang]) {
+      renderAiMarkdown(list,prdMarkdown[lang]);
       return;
     }
     if (!prdRules.length) {
@@ -2394,10 +2399,14 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       return '<div class="prd-item">' +
         '<div class="prd-item-top"><span class="prd-code">' + String(rule.code || '').replace(/[<>&]/g, '') + '</span>' +
         '<span class="prd-title">' + String(title).replace(/[<>&]/g, '') + '</span></div>' +
-        '<div class="prd-desc">' + String(desc).replace(/[<>&]/g, '') + '</div>' +
+        '<div class="prd-desc"></div>' +
         '<span class="prd-page" data-page="' + String(rule.sourcePage || '').replace(/["<>&]/g, '') + '">' +
         prdText('定位原型页面', 'Inspect page') + '</span></div>';
     }).join('');
+    Array.prototype.forEach.call(list.querySelectorAll('.prd-desc'),function(el,index) {
+      var rule = prdRules[index];
+      renderAiMarkdown(el,prdText(rule.descZh || rule.descEn,rule.descEn || rule.descZh) || '');
+    });
     Array.prototype.forEach.call(list.querySelectorAll('.prd-page'), function(el) {
       el.addEventListener('click', function() {
         var page = el.getAttribute('data-page');
@@ -2413,6 +2422,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       .then(function(d) {
         prdRules = d.rules || [];
         prdTitle = d.title || '';
+        prdMarkdown = {zh:d.markdownZh,en:d.markdownEn};
         prdLoaded = true;
         renderPrdDrawer();
       })
@@ -2625,7 +2635,10 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     function queuePaint() { if (!frame) frame = requestAnimationFrame(paint); }
     function receive(event, data) {
       if (controller !== aiController || controller.signal.aborted) return;
-      if (event === 'thinking' && typeof data.text === 'string') {
+      if (event === 'step') {
+        var progress = aiElement(row,'div',(data.label || '') + (data.target ? ' · ' + data.target : ''));
+        progress.className = 'ai-step'; row.insertBefore(progress,body);
+      } else if (event === 'thinking' && typeof data.text === 'string') {
         if (!details) {
           details = document.createElement('details'); details.className = 'ai-think active'; details.open = true; row.insertBefore(details,body);
           summary = aiElement(details,'summary'); thought = aiElement(details,'div'); started = Date.now(); tick(); timer = setInterval(tick,100);
@@ -2639,7 +2652,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
         if (data.meta && data.meta.interrupted) aiRow('bot',aiText('回答已中断','Answer interrupted'));
       } else if (event === 'error') throw new Error(data.message || aiText('回答失败','Unable to answer'));
     }
-    function renderAiJson(data) { if (data.thinking) receive('thinking',{text:data.thinking}); receive('done',data); }
+    function renderAiJson(data) { (data.steps || []).forEach(function(step) { receive('step',step); }); if (data.thinking) receive('thinking',{text:data.thinking}); receive('done',data); }
     try {
       var streaming = typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
       var response = await visitorFetch('/api/projects/' + projectId + '/ai/ask', {method:'POST',signal:controller.signal,

@@ -26,8 +26,9 @@ export function tokenBudget(value: unknown) {
   return Math.max(1000, Math.min(120000, Math.floor(Number(value) || 12000)));
 }
 
-export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
-export const messageTokens = (messages: ChatMessage[]) => messages.reduce((sum, message) => sum + estimateTokens(message.content) + 4, 0);
+export type ToolCall = {id:string;type:'function';function:{name:string;arguments:string}};
+export type ChatMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content: string; tool_calls?:ToolCall[]; tool_call_id?:string; name?:string; reasoning_content?:string };
+export const messageTokens = (messages: ChatMessage[]) => messages.reduce((sum, message) => sum + estimateTokens(message.content + (message.reasoning_content || '') + (message.tool_calls ? JSON.stringify(message.tool_calls) : '')) + 4, 0);
 
 export function sanitizeHistory(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];

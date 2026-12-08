@@ -41,14 +41,16 @@ import {
   analyzeReviewPin,
   answerReviewQuestion,
   streamReviewQuestion, type ReviewParams,
-  generatePrdRules,
   PrdRule,
   ReviewPinRecord
 } from '../aiService';
 import { openSse } from '../aiStream';
 import { clipChars } from '../aiContext';
 import { clearFailures, consume, createRateLimiter, failureLockRemaining, limitRegistration, registerFailure } from '../rateLimit';
-import { ensurePanorama, sanitizeCardOffsets, toRequirementBriefs, type ProjectTreePayload, type PanoramaRequirement } from '../requirements';
+import { ensurePanorama, sanitizeCardOffsets, sanitizeViewport, toRequirementBriefs, type ProjectTreePayload, type PanoramaRequirement } from '../requirements';
+import { regeneratePrdPreservingManual,savePrd } from '../prdStore';
+import { parsePrdMarkdown, rulesMarkdown } from '../prdSkill';
+import { compileProjectWiki,ensureProjectWiki,readWikiPage,wikiDirectory } from '../wikiEngine';
 
 export const apiRouter = express.Router();
 
@@ -415,7 +417,7 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
   );
 
   const prdRow = await db.get<any>(
-    `SELECT based_on_version, title, rules_json, updated_at FROM prd_documents WHERE project_id = ?`,
+    `SELECT * FROM prd_documents WHERE project_id = ?`,
     [projectRow.id]
   );
 
@@ -474,7 +476,7 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
       ? {
           basedOnVersion: prdRow.based_on_version,
           title: prdRow.title,
-          rules: await visiblePrdRules(db,projectRow.id,prdRow.rules_json),
+          ...await prdFields(db,projectRow.id,prdRow),
           updatedAt: prdRow.updated_at
         }
       : { basedOnVersion: projectRow.current_version, title: projectRow.name, rules: [], updatedAt: Date.now() },
@@ -862,7 +864,10 @@ apiRouter.patch('/projects/:id/panorama-layout', requireAuth, async (req: Authed
     const rl = consume(`panorama:layout:${userId}`, 60_000, 120);
     if (!rl.allowed) return res.set('Retry-After', String(rl.retryAfterSec)).status(429).json({ error: 'RATE_LIMITED', message: '操作过于频繁，请稍后重试' });
     const rawOffsets = req.body?.cardOffsets;
-    if (!rawOffsets || typeof rawOffsets !== 'object' || Array.isArray(rawOffsets) || Object.keys(rawOffsets).length > 600) {
+    const rawViewport = req.body?.viewport;
+    const viewport = sanitizeViewport(rawViewport);
+    if ((rawOffsets === undefined && rawViewport === undefined) || (rawViewport != null && !viewport) ||
+        (rawOffsets !== undefined && (!rawOffsets || typeof rawOffsets !== 'object' || Array.isArray(rawOffsets) || Object.keys(rawOffsets).length > 600))) {
       return res.status(400).json({ error: 'INVALID_LAYOUT', message: '无效的画布布局数据 / Invalid panorama layout' });
     }
     const requestedVersion = req.body?.version;
@@ -876,17 +881,34 @@ apiRouter.patch('/projects/:id/panorama-layout', requireAuth, async (req: Authed
       if (!project) return { error: 'NOT_FOUND', message: '项目不存在' };
       const verRow = await session.get(`SELECT id, version_num, entry_file, panorama_json FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE${lock}`, [project.id, requestedVersion ?? project.current_version]);
       if (!verRow) return { error: 'VERSION_NOT_FOUND', message: '版本不存在或已清理' };
-      const { nodes, edges, requirements } = ensurePanorama(verRow.panorama_json, verRow.entry_file || 'index.html');
-      const cardOffsets = sanitizeCardOffsets(rawOffsets, new Set(nodes.map(node => node.id)), new Set(requirements.map(requirement => requirement.id)));
-      const nextPanorama = { nodes, edges, requirements, ...(cardOffsets ? { cardOffsets } : {}) };
+      const nextPanorama = ensurePanorama(verRow.panorama_json, verRow.entry_file || 'index.html');
+      if (rawOffsets !== undefined) nextPanorama.cardOffsets = sanitizeCardOffsets(rawOffsets, new Set(nextPanorama.nodes.map(node => node.id)), new Set(nextPanorama.requirements.map(requirement => requirement.id)));
+      if (rawViewport === null) delete nextPanorama.viewport;
+      else if (viewport) nextPanorama.viewport = viewport;
       await session.run('UPDATE project_versions SET panorama_json = ? WHERE id = ?', [JSON.stringify(nextPanorama), verRow.id]);
       await session.run('UPDATE projects SET updated_at = ? WHERE id = ?', [Date.now(), project.id]);
-      return { ok: true, version: verRow.version_num, cardOffsets: cardOffsets ?? {} };
+      return { ok: true, version: verRow.version_num, cardOffsets: nextPanorama.cardOffsets ?? {}, viewport: nextPanorama.viewport ?? null };
     });
     return res.status(result.error ? 404 : 200).json(result);
   } catch (error) {
     return next(error);
   }
+});
+
+apiRouter.get('/projects/:id/wiki',requireAuth,async (req:AuthedRequest,res,next)=>{
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const db=await getDb();
+    const project=await db.get("SELECT id,current_version FROM projects WHERE id=? AND owner_id=? AND status='active' AND deleted_at IS NULL",[req.params.id,req.user!.id]);
+    if (!project) return res.status(404).json({error:'NOT_FOUND'});
+    await ensureProjectWiki(db,project.id,project.current_version);
+    const base={projectId:project.id,version:project.current_version};
+    if (typeof req.query.slug==='string') {
+      const page=await readWikiPage(db,project.id,base.version,req.query.slug);
+      return page ? res.json({...base,...page}) : res.status(404).json({error:'PAGE_NOT_FOUND'});
+    }
+    return res.json({...base,pages:await wikiDirectory(db,project.id,base.version)});
+  } catch(error) {next(error);}
 });
 
 apiRouter.get('/projects/:id/tree', requireAuth, async (req: AuthedRequest, res) => {
@@ -1063,21 +1085,7 @@ apiRouter.post('/projects/:id/rollback', requireAuth, async (req: AuthedRequest,
     return res.status(404).json({ error: 'VERSION_NOT_FOUND', message: '目标历史版本不存在' });
   }
 
-  const domDigest = JSON.parse(verRow.dom_digest_json);
-  const syncedPins = await db.query<ReviewPinRecord>(
-    `SELECT id, pin_index, page_path, author_name, content, status
-     FROM review_pins WHERE project_id = ? AND is_hidden = FALSE AND deleted_at IS NULL AND status = 'synced' ORDER BY pin_index ASC`,
-    [row.id]
-  );
-  const rules = await generatePrdRules(
-    row.name,
-    orderDigestByEntry(domDigest, verRow.entry_file || 'index.html'),
-    syncedPins, {userId:req.user!.id,projectId:row.id,requirements:ensurePanorama(verRow.panorama_json, verRow.entry_file || 'index.html').requirements}
-  );
-  await db.run(
-    `UPDATE prd_documents SET based_on_version = ?, rules_json = ?, updated_at = ? WHERE project_id = ?`,
-    [targetVersion, JSON.stringify(rules), Date.now(), row.id]
-  );
+  await regeneratePrdPreservingManual(db,row,targetVersion,verRow);
 
   const updated = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [row.id]);
   const payload = await buildFullProjectPayload(db, updated, req, res);
@@ -1125,8 +1133,8 @@ function sanitizeManualPrdRules(rawRules: unknown, fallbackPage: string): PrdRul
     const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     const titleZh = cleanText(item.titleZh, 160) || cleanText(item.titleEn, 160);
     const titleEn = cleanText(item.titleEn, 160) || titleZh;
-    const descZh = cleanText(item.descZh, 2000) || cleanText(item.descEn, 2000);
-    const descEn = cleanText(item.descEn, 2000) || descZh;
+    const descZh = cleanText(item.descZh, 8000) || cleanText(item.descEn, 8000);
+    const descEn = cleanText(item.descEn, 8000) || descZh;
     if (!titleZh && !descZh) return;
 
     let id = cleanText(item.id, 64) || `rule-manual-${index + 1}`;
@@ -1149,43 +1157,10 @@ function sanitizeManualPrdRules(rawRules: unknown, fallbackPage: string): PrdRul
   return rules.length > 0 ? rules : null;
 }
 
-async function regeneratePrdPreservingManual(
-  db: DbAdapter,
-  project: any,
-  domDigest: any[],
-  syncedPins: ReviewPinRecord[]
-) {
-  const existing = await db.get<any>(
-    `SELECT rules_json FROM prd_documents WHERE project_id = ?`,
-    [project.id]
-  );
-  let manualRules: PrdRule[] = [];
-  if (existing?.rules_json) {
-    try {
-      const parsed = JSON.parse(existing.rules_json) as PrdRule[];
-      manualRules = parsed.filter(rule => rule && (rule as any).manual);
-    } catch {
-      manualRules = [];
-    }
-  }
-  const verRow = await db.get<any>(
-    `SELECT entry_file, panorama_json FROM project_versions WHERE project_id = ? AND version_num = ?`,
-    [project.id, project.current_version]
-  );
-  const autoRules = await generatePrdRules(
-    project.name,
-    orderDigestByEntry(domDigest, verRow?.entry_file || 'index.html'),
-    syncedPins, {userId:project.owner_id,projectId:project.id,requirements:ensurePanorama(verRow?.panorama_json ?? {}, verRow?.entry_file || 'index.html').requirements}
-  );
-  // Hand-edited rules win over regenerated ones that share the same id, so a
-  // PM's wording is never silently overwritten by pin syncs.
-  const manualIds = new Set(manualRules.map(rule => rule.id));
-  const merged = [...autoRules.filter(rule => !manualIds.has(rule.id)), ...manualRules];
-  await db.run(
-    `UPDATE prd_documents SET based_on_version = ?, rules_json = ?, updated_at = ? WHERE project_id = ?`,
-    [project.current_version, JSON.stringify(merged), Date.now(), project.id]
-  );
-  return merged;
+async function prdFields(db:DbAdapter,id:string,row:any) {
+  const rules=await visiblePrdRules(db,id,row?.rules_json);
+  const filtered=rules.length!==JSON.parse(row?.rules_json || '[]').length;
+  return {rules,markdownZh:filtered ? rulesMarkdown(row.title,rules) : row?.markdown_zh || '',markdownEn:filtered ? rulesMarkdown(row.title,rules,'en') : row?.markdown_en || '',skillName:row?.skill_name ?? null,skillVersion:row?.skill_version ?? null,generatedBy:row?.generated_by ?? null};
 }
 
 apiRouter.get('/projects/:id/public-pins', async (req: AuthedRequest, res) => {
@@ -1216,15 +1191,14 @@ apiRouter.get('/projects/:id/public-prd', async (req: AuthedRequest, res) => {
     return res.status(403).json({ error: 'FORBIDDEN' });
   }
   const prdRow = await db.get<any>(
-    `SELECT based_on_version, title, rules_json, updated_at FROM prd_documents WHERE project_id = ?`,
+    `SELECT * FROM prd_documents WHERE project_id = ?`,
     [project.id]
   );
-  const rules=await visiblePrdRules(db,project.id,prdRow?.rules_json);
   return res.json({
     title: prdRow?.title || `${project.name} · PRD`,
     basedOnVersion: prdRow?.based_on_version || project.current_version,
     updatedAt: prdRow?.updated_at || Date.now(),
-    rules
+    ...await prdFields(db,project.id,prdRow)
   });
 });
 
@@ -1354,6 +1328,7 @@ apiRouter.post('/projects/:id/pins', async (req: AuthedRequest, res) => {
     return pinIndex;
   });
   if (!nextIndex) return res.status(403).json({error:'PIN_QUOTA_EXCEEDED'});
+  await compileProjectWiki(db,project.id,project.current_version);
 
   const pinSnapshot = toPinAnalyzeSnapshot({
     id: pinId,
@@ -1469,18 +1444,7 @@ apiRouter.patch('/projects/:id/pins/:pinId', requireAuth, async (req: AuthedRequ
 
   // Re-sync PRD rules when a pin is synced or unsynced, while preserving any
   // PRD sections the PM hand-edited in the workspace.
-  const verRow = await db.get<any>(
-    `SELECT dom_digest_json FROM project_versions WHERE project_id = ? AND version_num = ?`,
-    [project.id, project.current_version]
-  );
-  if (verRow) {
-    const syncedPins = await db.query<ReviewPinRecord>(
-      `SELECT id, pin_index, page_path, author_name, content, status
-       FROM review_pins WHERE project_id = ? AND is_hidden = FALSE AND deleted_at IS NULL AND status = 'synced' ORDER BY pin_index ASC`,
-      [project.id]
-    );
-    await regeneratePrdPreservingManual(db, project, JSON.parse(verRow.dom_digest_json), syncedPins);
-  }
+  await regeneratePrdPreservingManual(db,project,project.current_version);
 
   const payload = await buildFullProjectPayload(db, project, req, res);
   return res.json({ project: payload });
@@ -1495,11 +1459,36 @@ apiRouter.patch('/projects/:id/prd', requireAuth, async (req: AuthedRequest, res
   if (!project) return res.status(404).json({ error: 'NOT_FOUND', message: '项目不存在 / Project not found' });
 
   const verRow = await db.get<any>(
-    `SELECT entry_file FROM project_versions WHERE project_id = ? AND version_num = ?`,
+    `SELECT entry_file, dom_digest_json FROM project_versions WHERE project_id = ? AND version_num = ?`,
     [project.id, project.current_version]
   );
   const fallbackPage = verRow?.entry_file || 'index.html';
-  const rules = sanitizeManualPrdRules(req.body?.rules, fallbackPage);
+  const pagePaths: string[] = (() => {
+    try {
+      return (JSON.parse(verRow?.dom_digest_json || '[]') as Array<{ path?: string }>).map(p => p.path || '').filter(Boolean);
+    } catch {
+      return [fallbackPage];
+    }
+  })();
+  const body=req.body || {};
+  const existing=await db.get('SELECT * FROM prd_documents WHERE project_id=?',[project.id]);
+  if (!['rules','title','markdownZh','markdownEn'].some(key=>key in body) || ['title','markdownZh','markdownEn'].some(key=>key in body && typeof body[key]!=='string')) return res.status(400).json({error:'INVALID_PRD'});
+  if (('markdownZh' in body && !body.markdownZh.trim()) || ('markdownEn' in body && !body.markdownEn.trim())) {
+    return res.status(400).json({ error: 'INVALID_PRD_MARKDOWN', message: 'PRD 正文不能为空 / PRD markdown cannot be empty' });
+  }
+  const existingRules: PrdRule[] = JSON.parse(existing?.rules_json || '[]');
+  let rules: PrdRule[] | null;
+  if (body.rules !== undefined) {
+    rules = sanitizeManualPrdRules(body.rules, fallbackPage);
+  } else if (typeof body.markdownZh === 'string') {
+    const parsed = parsePrdMarkdown(body.markdownZh.slice(0, 120000), pagePaths.length ? pagePaths : [fallbackPage]);
+    const syncedPinRules = existingRules.filter(rule => rule.id.startsWith('rule-pin-'));
+    rules = parsed.length
+      ? [...parsed.map(section => ({ ...section, manual: true })), ...syncedPinRules].slice(0, 80)
+      : existingRules.map(rule => ({ ...rule, manual: true }));
+  } else {
+    rules = existingRules;
+  }
   if (!rules) {
     return res.status(400).json({
       error: 'INVALID_PRD_RULES',
@@ -1507,26 +1496,12 @@ apiRouter.patch('/projects/:id/prd', requireAuth, async (req: AuthedRequest, res
     });
   }
 
-  const existing = await db.get<any>(
-    `SELECT title FROM prd_documents WHERE project_id = ?`,
-    [project.id]
-  );
   const title =
     cleanText(req.body?.title, 200) || existing?.title || `${project.name} · PRD`;
-  const now = Date.now();
-
-  if (existing) {
-    await db.run(
-      `UPDATE prd_documents SET based_on_version = ?, title = ?, rules_json = ?, updated_at = ? WHERE project_id = ?`,
-      [project.current_version, title, JSON.stringify(rules), now, project.id]
-    );
-  } else {
-    await db.run(
-      `INSERT INTO prd_documents (project_id, based_on_version, title, rules_json, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [project.id, project.current_version, title, JSON.stringify(rules), now]
-    );
-  }
+  const markdownZh=typeof body.markdownZh==='string' ? body.markdownZh.slice(0,120000) : body.rules || !existing?.markdown_zh ? rulesMarkdown(title,rules) : existing.markdown_zh;
+  const markdownEn=typeof body.markdownEn==='string' ? body.markdownEn.slice(0,120000) : body.rules || !existing?.markdown_en ? rulesMarkdown(title,rules,'en') : existing.markdown_en;
+  await savePrd(db,project.id,project.current_version,title,{rules,markdownZh,markdownEn,generatedBy:'manual',tokenCost:0},await getConfigValue<string>('ai.prompt_version'));
+  await compileProjectWiki(db,project.id,project.current_version);
 
   const payload = await buildFullProjectPayload(db, project, req, res);
   return res.json({ project: payload });
@@ -1541,27 +1516,12 @@ apiRouter.post('/projects/:id/prd/regenerate', requireAuth,createRateLimiter('pr
   if (!project) return res.status(404).json({ error: 'NOT_FOUND' });
 
   const verRow = await db.get<any>(
-    `SELECT dom_digest_json, entry_file FROM project_versions
+    `SELECT dom_digest_json, entry_file, panorama_json, storage_dir FROM project_versions
      WHERE project_id = ? AND version_num = ?`,
     [project.id, project.current_version]
   );
-  const syncedPins = await db.query<ReviewPinRecord>(
-    `SELECT id, pin_index, page_path, author_name, content, status
-     FROM review_pins WHERE project_id = ? AND is_hidden = FALSE AND deleted_at IS NULL AND status = 'synced' ORDER BY pin_index ASC`,
-    [project.id]
-  );
-  const rules = await generatePrdRules(
-    project.name,
-    orderDigestByEntry(
-      verRow ? JSON.parse(verRow.dom_digest_json) : [],
-      verRow?.entry_file || 'index.html'
-    ),
-    syncedPins, {userId:req.user!.id,projectId:project.id,requirements:ensurePanorama(verRow?.panorama_json ?? {}, verRow?.entry_file || 'index.html').requirements}
-  );
-  await db.run(
-    `UPDATE prd_documents SET based_on_version = ?, rules_json = ?, updated_at = ? WHERE project_id = ?`,
-    [project.current_version, JSON.stringify(rules), Date.now(), project.id]
-  );
+  if (!verRow) return res.status(404).json({error:'VERSION_NOT_FOUND'});
+  await regeneratePrdPreservingManual(db,project,project.current_version,verRow,{forceOverwriteManualMarkdown:true});
 
   const payload = await buildFullProjectPayload(db, project, req, res);
   return res.json({ project: payload });

@@ -39,12 +39,12 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
     id: 'deepseek',
     label: 'DeepSeek',
     subtitle: '高性价比推理',
-    recommendedName: 'DeepSeek Chat',
+    recommendedName: 'DeepSeek V4.1 Flash（主力推荐）',
     isLocal: false,
     provider: 'deepseek',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
-    recommendedModels: ['deepseek-chat', 'deepseek-reasoner']
+    defaultModel: 'deepseek-v4.1-flash',
+    recommendedModels: ['deepseek-v4.1-flash', 'deepseek-chat', 'deepseek-reasoner']
   },
   {
     id: 'qwen',
@@ -731,7 +731,7 @@ const INITIAL_MODEL_FORM: ModelFormState = {
   name: '',
   provider: 'deepseek',
   baseUrl: 'https://api.deepseek.com/v1',
-  modelId: 'deepseek-chat',
+  modelId: 'deepseek-v4.1-flash',
   apiKey: '',
   apiKeyVisible: false,
   clearApiKey: false,
@@ -3874,7 +3874,7 @@ export function AiModelsPage({ admin, onToast, onNavigate }: AdminPageProps) {
                     required
                     maxLength={80}
                     disabled={savingModel}
-                    placeholder="例如 DeepSeek V3 正式线"
+                    placeholder="例如 DeepSeek V4.1 Flash（主力推荐）"
                     value={modelForm.name}
                     onChange={(e) =>
                       setModelForm((prev) => ({ ...prev, name: e.target.value }))
@@ -3894,7 +3894,7 @@ export function AiModelsPage({ admin, onToast, onNavigate }: AdminPageProps) {
                     required
                     maxLength={128}
                     disabled={savingModel}
-                    placeholder="例如 deepseek-chat / qwen-plus"
+                    placeholder="例如 deepseek-v4.1-flash / qwen-plus"
                     value={modelForm.modelId}
                     onChange={(e) => {
                       invalidateModalTest();

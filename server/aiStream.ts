@@ -2,7 +2,8 @@ import type { Response } from 'express';
 import type { IncomingMessage } from 'node:http';
 import { modelResponseJson } from './aiModelService';
 
-export type StreamEvent = 'meta' | 'thinking' | 'delta' | 'done' | 'error';
+export type StreamEvent = 'meta' | 'step' | 'thinking' | 'delta' | 'done' | 'error';
+export interface WikiRetrievalStep { id:string; type:'wiki_index'|'wiki_search'|'wiki_read'|'wiki_links'|'source_read'; label:string; target?:string; summary?:string }
 export function openSse(res: Response) {
   res.set({'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform',Connection:'keep-alive','X-Accel-Buffering':'no'});
   res.flushHeaders();
@@ -62,10 +63,11 @@ function reasoning(delta: any): string {
   return typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : typeof delta?.reasoning === 'string' ? delta.reasoning : '';
 }
 
-export async function consumeModelStream(response: IncomingMessage, signal: AbortSignal, emit: (parts: Fragments) => void) {
+export async function consumeModelStream(response: IncomingMessage, signal: AbortSignal, emit: (parts: Fragments) => void, onTool?:(calls:unknown)=>void) {
   const limit = 4 * 1024 * 1024;
   if (response.headers['content-type']?.toLowerCase().includes('application/json')) {
     const data = await modelResponseJson(response, signal, limit);
+    onTool?.(data?.choices?.[0]?.message?.tool_calls);
     emit(splitMessage(data?.choices?.[0]?.message));
     return data?.usage;
   }
@@ -83,6 +85,7 @@ export async function consumeModelStream(response: IncomingMessage, signal: Abor
     if (data.usage) usage = data.usage;
     const choice = data.choices?.[0];
     if (choice?.finish_reason) finished = true;
+    onTool?.(choice?.delta?.tool_calls);
     const parts = splitter.push(typeof choice?.delta?.content === 'string' ? choice.delta.content : '');
     emit({...parts, thinking: reasoning(choice?.delta) + parts.thinking});
     return false;

@@ -39,8 +39,8 @@ export const CONFIG = {
   RATE_LIMIT_ENABLED: process.env.RATE_LIMIT_ENABLED !== 'false',
   // Optional OpenAI-compatible LLM endpoint (DeepSeek / Qwen / OpenAI / NewAPI)
   LLM_API_KEY: process.env.LLM_API_KEY || '',
-  LLM_BASE_URL: (process.env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, ''),
-  LLM_MODEL: process.env.LLM_MODEL || 'gpt-4o-mini'
+  LLM_BASE_URL: (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/$/, ''),
+  LLM_MODEL: process.env.LLM_MODEL || 'deepseek-v4.1-flash'
 };
 
 export function isStrongSigningSecret(value: string): boolean {

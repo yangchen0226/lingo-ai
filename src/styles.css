@@ -3010,6 +3010,190 @@ body::-webkit-scrollbar {
   flex-shrink: 0;
 }
 
+/* Wiki Retrieval Trace Block */
+.lg-ai-wiki-box {
+  border-radius: 13px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(248, 250, 252, 0.9);
+  overflow: hidden;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.lg-ai-wiki-box.is-active {
+  border-color: rgba(16, 185, 129, 0.28);
+  background: rgba(236, 253, 245, 0.5);
+}
+
+.lg-ai-wiki-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--ink-600, #475569);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  transition: color 0.16s, background 0.16s;
+}
+
+.lg-ai-wiki-toggle:hover {
+  background: rgba(15, 23, 42, 0.03);
+  color: var(--ink-900);
+}
+
+.lg-ai-wiki-box.is-active .lg-ai-wiki-toggle {
+  color: #047857;
+}
+
+.lg-ai-wiki-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lg-ai-wiki-title {
+  flex-shrink: 0;
+  font-weight: 650;
+  color: var(--ink-700);
+}
+
+.lg-ai-wiki-box.is-active .lg-ai-wiki-title {
+  color: #047857;
+}
+
+.lg-ai-wiki-sep {
+  color: var(--ink-400);
+  flex-shrink: 0;
+}
+
+.lg-ai-wiki-summary-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-500);
+  font-weight: 500;
+}
+
+.lg-ai-wiki-box.is-active .lg-ai-wiki-summary-text {
+  color: #047857;
+}
+
+.lg-ai-wiki-body {
+  padding: 2px 11px 10px 11px;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.lg-ai-wiki-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.lg-ai-wiki-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.lg-ai-wiki-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.lg-ai-wiki-badge.is-wiki_index {
+  background: rgba(15, 23, 42, 0.06);
+  color: #334155;
+}
+
+.lg-ai-wiki-badge.is-wiki_search {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369A1;
+}
+
+.lg-ai-wiki-badge.is-wiki_read {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+}
+
+.lg-ai-wiki-badge.is-wiki_links {
+  background: rgba(99, 102, 241, 0.12);
+  color: #4338CA;
+}
+
+.lg-ai-wiki-badge.is-source_read {
+  background: rgba(245, 158, 11, 0.14);
+  color: #B45309;
+}
+
+.lg-ai-wiki-step-svg {
+  flex-shrink: 0;
+}
+
+.lg-ai-wiki-step-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lg-ai-wiki-step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lg-ai-wiki-step-label {
+  font-weight: 600;
+  color: var(--ink-800, #1E293B);
+}
+
+.lg-ai-wiki-target {
+  font-family: "SF Mono", "JetBrains Mono", Menlo, monospace;
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.055);
+  color: #334155;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lg-ai-wiki-step-summary {
+  font-size: 11px;
+  color: var(--ink-500);
+  line-height: 1.48;
+  word-break: break-word;
+}
+
 /* Thinking Collapsible Block */
 .lg-ai-think-box {
   border-radius: 13px;
@@ -3236,6 +3420,40 @@ body::-webkit-scrollbar {
   font-size: 11px;
 }
 
+.lg-cite-pill.is-static {
+  cursor: default;
+}
+
+.lg-cite-type {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.07);
+  color: var(--ink-600, #475569);
+}
+
+.lg-cite-pill.is-type-wiki .lg-cite-type {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.lg-cite-pill.is-type-source .lg-cite-type {
+  background: rgba(245, 158, 11, 0.14);
+  color: #B45309;
+}
+
+.lg-cite-pill.is-type-rule .lg-cite-type {
+  background: rgba(99, 102, 241, 0.12);
+  color: #4338CA;
+}
+
+.lg-cite-pill.is-type-pin .lg-cite-type {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369A1;
+}
+
 .lg-ai-quick-row {
   display: flex;
   flex-wrap: wrap;
@@ -3373,6 +3591,47 @@ body::-webkit-scrollbar {
 
 .lg-md-nested {
   margin: 3px 0 3px;
+}
+
+.lg-md-ul.is-task-list {
+  list-style: none;
+  padding-left: 4px;
+}
+
+.lg-md-task-item {
+  list-style: none;
+}
+
+.lg-md-task-row {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.lg-md-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-top: 4px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(100, 116, 139, 0.45);
+  background: #FFFFFF;
+  color: #FFFFFF;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.lg-md-check.is-checked {
+  border-color: var(--emerald-500, #10B981);
+  background: var(--emerald-500, #10B981);
+}
+
+.lg-md-task-text.is-checked {
+  color: var(--ink-500);
 }
 
 .lg-md-quote {

@@ -158,12 +158,14 @@ async function getProject(ctx:OwnerContext, args:Args) {
   const pinRules = new Set((await db.query(`SELECT id FROM review_pins WHERE ${visible}`,[project.id])).map(pin => `rule-pin-${pin.id}`));
   const rules = (JSON.parse(doc?.rules_json || '[]') as PrdRule[]).filter(rule => !rule.id.startsWith('rule-pin-') || pinRules.has(rule.id)).slice(0,80)
     .map(rule => ({id:rule.id,code:rule.code,tag:rule.tag,sourcePage:rule.sourcePage,title:args.lang==='en'?rule.titleEn:rule.titleZh,
-      desc:[...(args.lang==='en'?rule.descEn:rule.descZh) || ''].slice(0,400).join('')}));
+      desc:[...(args.lang==='en'?rule.descEn:rule.descZh) || ''].slice(0,1200).join('')}));
+  const markdown=(JSON.parse(doc?.rules_json || '[]') as PrdRule[]).some(rule=>rule.id.startsWith('rule-pin-') && !pinRules.has(rule.id))
+    ? rules.map(rule=>`## ${rule.title}\n\n${rule.desc}`).join('\n\n') : (args.lang==='en'?doc?.markdown_en:doc?.markdown_zh) || '';
   return {id:project.id,slug:project.slug,name:project.name,currentVersion:project.current_version,entryFile:version.entry_file,
     ...links(ctx.baseUrl,project,version.entry_file,version.version_num),createdAt:project.created_at,updatedAt:project.updated_at,
     passcodeEnabled:project.passcode_enabled,watermarkEnabled:project.watermark_enabled,expiresAt:project.expires_at,totalViews:project.total_views,
     versions,requirements,pages:nodes.filter(page => page.id === page.path).map(page => ({...page,requirementId:requirementFor(page.path,requirements)})),pins,
-    prd:{lang:args.lang ?? 'zh',basedOnVersion:doc?.based_on_version,title:doc?.title,rules,updatedAt:doc?.updated_at}};
+    prd:{lang:args.lang ?? 'zh',basedOnVersion:doc?.based_on_version,title:doc?.title,rules,updatedAt:doc?.updated_at,skillName:doc?.skill_name,markdown:markdown.slice(0,16000)}};
 }
 function requirementFor(file:string, requirements:PanoramaRequirement[]) {
   const exact = requirements.find(req => req.pagePaths.includes(file));

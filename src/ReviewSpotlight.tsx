@@ -4,7 +4,8 @@ import {
   api,
   ReviewFinding,
   StreamReviewHistoryItem,
-  StreamReviewMeta
+  StreamReviewMeta,
+  WikiRetrievalStep
 } from './api';
 import { I18N, Lang } from './i18n';
 import { Icon } from './Icons';
@@ -26,6 +27,8 @@ interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  steps?: WikiRetrievalStep[];
+  stepsOpen?: boolean;
   thinking?: string;
   thinkingStartedAt?: number;
   thinkingMs?: number;
@@ -63,6 +66,162 @@ function formatModelBadge(
     return { label: t.aiModelFallback, isFallback: true };
   }
   return null;
+}
+
+function WikiStepIcon({ type }: { type: WikiRetrievalStep['type'] }) {
+  const paths: Record<WikiRetrievalStep['type'], React.ReactNode> = {
+    wiki_index: (
+      <>
+        <path d="M4 6h16" />
+        <path d="M4 12h16" />
+        <path d="M4 18h10" />
+      </>
+    ),
+    wiki_search: (
+      <>
+        <circle cx="11" cy="11" r="6.5" />
+        <path d="m20 20-3.8-3.8" />
+      </>
+    ),
+    wiki_read: (
+      <>
+        <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21V5.5z" />
+        <path d="M8 8h8" />
+        <path d="M8 12h6" />
+      </>
+    ),
+    wiki_links: (
+      <>
+        <path d="M10 13a4 4 0 0 0 5.66 0l2.83-2.83a4 4 0 0 0-5.66-5.66L11.5 5.84" />
+        <path d="M14 11a4 4 0 0 0-5.66 0L5.51 13.83a4 4 0 1 0 5.66 5.66l1.33-1.33" />
+      </>
+    ),
+    source_read: (
+      <>
+        <path d="m8 8-4 4 4 4" />
+        <path d="m16 8 4 4-4 4" />
+        <path d="m13.5 5-3 14" />
+      </>
+    )
+  };
+  return (
+    <svg
+      className="lg-ai-wiki-step-svg"
+      width={12}
+      height={12}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {paths[type]}
+    </svg>
+  );
+}
+
+function getWikiStepTypeLabel(
+  type: WikiRetrievalStep['type'],
+  t: (typeof I18N)[Lang]
+): string {
+  switch (type) {
+    case 'wiki_index':
+      return t.aiWikiTypeIndex;
+    case 'wiki_search':
+      return t.aiWikiTypeSearch;
+    case 'wiki_read':
+      return t.aiWikiTypeRead;
+    case 'wiki_links':
+      return t.aiWikiTypeLinks;
+    case 'source_read':
+      return t.aiWikiTypeSource;
+  }
+}
+
+function WikiRetrievalBlock({
+  steps,
+  isRetrieving,
+  isOpen,
+  lang,
+  onToggle
+}: {
+  steps: WikiRetrievalStep[];
+  isRetrieving: boolean;
+  isOpen: boolean;
+  lang: Lang;
+  onToggle: () => void;
+}) {
+  const t = I18N[lang];
+  if (!steps || steps.length === 0) return null;
+
+  const latest = steps[steps.length - 1];
+  const liveLabel = latest
+    ? `${t.aiWikiSearching}${latest.label}${latest.target ? ` ${latest.target}` : ''}…`
+    : t.aiWikiTitle;
+  const doneLabel = `${t.aiWikiDonePrefix}${steps.length}${
+    steps.length === 1 ? t.aiWikiStepSingle : t.aiWikiStepUnit
+  }`;
+
+  return (
+    <div
+      className={`lg-ai-wiki-box ${isRetrieving ? 'is-active' : ''} ${isOpen ? 'is-open' : ''}`}
+    >
+      <button
+        type="button"
+        className="lg-ai-wiki-toggle"
+        aria-expanded={isOpen}
+        onClick={onToggle}
+      >
+        <span className="lg-ai-wiki-left">
+          <span
+            className={isRetrieving ? 'lg-ai-breath-dot' : 'lg-ai-done-dot'}
+            aria-hidden="true"
+          />
+          <span className="lg-ai-wiki-title">{t.aiWikiTitle}</span>
+          <span className="lg-ai-wiki-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="lg-ai-wiki-summary-text" title={isRetrieving ? liveLabel : doneLabel}>
+            {isRetrieving ? liveLabel : doneLabel}
+          </span>
+        </span>
+        <span className="lg-ai-think-arrow" aria-hidden="true">
+          {isOpen ? '▾' : '▸'}
+        </span>
+      </button>
+
+      {isOpen && (
+        <div className="lg-ai-wiki-body">
+          <ol className="lg-ai-wiki-list">
+            {steps.map(step => (
+              <li key={step.id} className="lg-ai-wiki-step">
+                <span className={`lg-ai-wiki-badge is-${step.type}`}>
+                  <WikiStepIcon type={step.type} />
+                  <span>{getWikiStepTypeLabel(step.type, t)}</span>
+                </span>
+                <div className="lg-ai-wiki-step-main">
+                  <div className="lg-ai-wiki-step-top">
+                    <span className="lg-ai-wiki-step-label">{step.label}</span>
+                    {step.target && (
+                      <code className="lg-ai-wiki-target" title={step.target}>
+                        {step.target}
+                      </code>
+                    )}
+                  </div>
+                  {step.summary && (
+                    <div className="lg-ai-wiki-step-summary">{step.summary}</div>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ThinkingBlock({
@@ -286,6 +445,19 @@ export function ReviewSpotlight({
     stickToBottomRef.current = distFromBottom < 48;
   };
 
+  const handleToggleSteps = useCallback((msgId: string) => {
+    setMessages(prev =>
+      prev.map(msg =>
+        msg.id === msgId
+          ? {
+              ...msg,
+              stepsOpen: !msg.stepsOpen
+            }
+          : msg
+      )
+    );
+  }, []);
+
   const handleToggleThinking = useCallback(
     (msgId: string) => {
       clearCollapseTimer(msgId);
@@ -427,6 +599,24 @@ export function ReviewSpotlight({
               )
             );
           },
+          onStep: step => {
+            if (reqSeqRef.current !== reqSeq) return;
+            setMessages(prev =>
+              prev.map(msg => {
+                if (msg.id !== assistantMsgId) return msg;
+                const existing = msg.steps || [];
+                const idx = existing.findIndex(item => item.id === step.id);
+                const nextSteps =
+                  idx >= 0
+                    ? existing.map((item, i) => (i === idx ? step : item))
+                    : [...existing, step];
+                return {
+                  ...msg,
+                  steps: nextSteps
+                };
+              })
+            );
+          },
           onThinking: chunk => {
             if (reqSeqRef.current !== reqSeq || !chunk) return;
             sawThinking = true;
@@ -507,10 +697,25 @@ export function ReviewSpotlight({
                   ? { ...(msg.meta || {}), ...done.meta }
                   : msg.meta;
 
+                const dedupeSteps = (list: WikiRetrievalStep[] | undefined): WikiRetrievalStep[] | undefined => {
+                  if (!list || list.length === 0) return undefined;
+                  const out: WikiRetrievalStep[] = [];
+                  for (const step of list) {
+                    const idx = out.findIndex(item => item.id === step.id);
+                    if (idx >= 0) out[idx] = step;
+                    else out.push(step);
+                  }
+                  return out;
+                };
+                const finalSteps = dedupeSteps(
+                  done.steps && done.steps.length > 0 ? done.steps : msg.steps
+                );
+
                 if (isInterrupted && finalContent.trim().length === 0) {
                   return {
                     ...msg,
                     content: '',
+                    ...(finalSteps && finalSteps.length > 0 ? { steps: finalSteps } : {}),
                     thinking: finalThinking || undefined,
                     thinkingDone: hasThinking ? true : msg.thinkingDone,
                     thinkingMs: finalThinkingMs,
@@ -525,6 +730,7 @@ export function ReviewSpotlight({
                 return {
                   ...msg,
                   content: finalContent,
+                  ...(finalSteps && finalSteps.length > 0 ? { steps: finalSteps } : {}),
                   thinking: finalThinking || undefined,
                   thinkingDone: hasThinking ? true : msg.thinkingDone,
                   thinkingMs: finalThinkingMs,
@@ -772,10 +978,13 @@ export function ReviewSpotlight({
                     }
 
                     const msgStreaming = msg.status === 'streaming';
+                    const hasSteps = Boolean(msg.steps && msg.steps.length > 0);
+                    const isRetrievingActive =
+                      msgStreaming && hasSteps && !msg.thinking && !msg.content;
                     const isThinkingActive =
                       msgStreaming && Boolean(msg.thinking) && !msg.thinkingDone;
                     const showConnecting =
-                      msgStreaming && !msg.thinking && !msg.content;
+                      msgStreaming && !hasSteps && !msg.thinking && !msg.content;
 
                     return (
                       <div key={msg.id} className="lg-ai-msg is-assistant">
@@ -784,6 +993,16 @@ export function ReviewSpotlight({
                             <span className="lg-ai-breath-dot" aria-hidden="true" />
                             <span>{t.aiConnecting}</span>
                           </div>
+                        )}
+
+                        {hasSteps && msg.steps && (
+                          <WikiRetrievalBlock
+                            steps={msg.steps}
+                            isRetrieving={isRetrievingActive}
+                            isOpen={Boolean(msg.stepsOpen)}
+                            lang={lang}
+                            onToggle={() => handleToggleSteps(msg.id)}
+                          />
                         )}
 
                         {msg.thinking && (
@@ -840,27 +1059,72 @@ export function ReviewSpotlight({
 
                         {msg.citations && msg.citations.length > 0 && (
                           <div className="lg-ai-citations">
-                            {msg.citations.map((citation, cIdx) => (
-                              <button
-                                key={cIdx}
-                                type="button"
-                                className="lg-recent-pill lg-cite-pill"
-                                onClick={() => {
-                                  if (citation.ruleCode) {
-                                    collapseDrawer();
-                                    onOpenRule(citation.ruleCode);
-                                    return;
-                                  }
-                                  if (citation.pagePath) {
-                                    collapseDrawer();
-                                    onOpenPage(citation.pagePath);
-                                  }
-                                }}
-                              >
-                                <Icon name="external" size={11} />
-                                <span>{citation.label}</span>
-                              </button>
-                            ))}
+                            {msg.citations.map((citation, cIdx) => {
+                              const citeType =
+                                citation.type ||
+                                (citation.ruleCode
+                                  ? 'rule'
+                                  : citation.pagePath
+                                    ? 'page'
+                                    : citation.slug
+                                      ? 'wiki'
+                                      : 'page');
+                              const canNavigate = Boolean(citation.ruleCode || citation.pagePath);
+                              const typeBadge =
+                                citeType === 'wiki'
+                                  ? 'Wiki'
+                                  : citeType === 'source'
+                                    ? lang === 'zh'
+                                      ? '源码'
+                                      : 'Src'
+                                    : citeType === 'pin'
+                                      ? lang === 'zh'
+                                        ? '批注'
+                                        : 'Pin'
+                                      : citeType === 'rule'
+                                        ? 'PRD'
+                                        : null;
+                              if (!canNavigate) {
+                                return (
+                                  <span
+                                    key={cIdx}
+                                    className={`lg-recent-pill lg-cite-pill is-static is-type-${citeType}`}
+                                    title={citation.slug || citation.label}
+                                  >
+                                    {typeBadge && (
+                                      <span className="lg-cite-type">{typeBadge}</span>
+                                    )}
+                                    <span>{citation.label}</span>
+                                  </span>
+                                );
+                              }
+                              return (
+                                <button
+                                  key={cIdx}
+                                  type="button"
+                                  className={`lg-recent-pill lg-cite-pill is-type-${citeType}`}
+                                  title={citation.slug || citation.pagePath || citation.ruleCode || citation.label}
+                                  onClick={() => {
+                                    if (citation.ruleCode) {
+                                      collapseDrawer();
+                                      onOpenRule(citation.ruleCode);
+                                      return;
+                                    }
+                                    if (citation.pagePath) {
+                                      collapseDrawer();
+                                      onOpenPage(citation.pagePath);
+                                    }
+                                  }}
+                                >
+                                  {typeBadge ? (
+                                    <span className="lg-cite-type">{typeBadge}</span>
+                                  ) : (
+                                    <Icon name="external" size={11} />
+                                  )}
+                                  <span>{citation.label}</span>
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

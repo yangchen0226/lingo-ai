@@ -295,14 +295,14 @@
 | config_key | 名称与说明 | 现状来源 | 类型与校验 | 默认值 | 加密 | 生效 |
 |---|---|---|---|---|---|---|
 | `ai.routes` | 任务到「provider + model + 参数」的路由表（JSON） | hard（单模型） | JSON，键 ∈ `pin_analyze/prd_generate/qa/owner_review` | 见下三行 | 否 | 热 |
-| `ai.route.pin_analyze` | 批注分析路由 | hard | `{provider,model}` | `{openai,gpt-4o-mini}` | 否 | 热 |
-| `ai.route.prd_generate` | PRD 生成路由（建议更强模型） | hard | 同上 | `{openai,gpt-4o}` | 否 | 热 |
-| `ai.route.qa` | 问答路由 | hard | 同上 | `{openai,gpt-4o-mini}` | 否 | 热 |
-| `ai.route.owner_review` | 作者侧全面评审路由（`POST /api/projects/:id/ai/review`） | hard(`server/aiService.ts:706`) | `{provider,model}` | `{openai,gpt-4o}` | 否 | 热 |
+| `ai.route.pin_analyze` | 批注分析路由 | hard | `{provider,model}` | `{deepseek,deepseek-v4.1-flash}` | 否 | 热 |
+| `ai.route.prd_generate` | PRD 生成路由 | hard | 同上 | `{deepseek,deepseek-v4.1-flash}` | 否 | 热 |
+| `ai.route.qa` | 问答路由 | hard | 同上 | `{deepseek,deepseek-v4.1-flash}` | 否 | 热 |
+| `ai.route.owner_review` | 作者侧全面评审路由 | hard | 同上 | `{deepseek,deepseek-v4.1-flash}` | 否 | 热 |
 | `ai.response_format_json` | 是否下发 `response_format: json_object`（兼容部分不支持该字段的私部署模型） | hard(`server/aiService.ts:69,497`) | boolean | `true` | 否 | 热 |
 | `ai.llm_api_key` | 主 Key | env:`LLM_API_KEY` | 8–256 字节 | 空 | 是 | 热 |
 | `ai.llm_base_url` | 兼容 OpenAI 协议的 Base URL | env:`LLM_BASE_URL` | https url | `https://api.openai.com/v1` | 否 | 热 |
-| `ai.llm_model_default` | 默认模型名 | env:`LLM_MODEL` | 1–64 字符 | `gpt-4o-mini` | 否 | 热 |
+| `ai.llm_model_default` | 默认模型名 | env:`LLM_MODEL` | 1–64 字符 | `deepseek-v4.1-flash` | 否 | 热 |
 | `ai.temperature` | 采样温度 | hard（0.2） | 0–2，步长 0.05 | `0.2` | 否 | 热 |
 | `ai.top_p` | 核采样 | hard（缺省） | 0.1–1 | `1` | 否 | 热 |
 | `ai.max_tokens` | **单次输出上限（当前完全缺失，成本最大漏洞）** | 新增 | 256–8192 | `2048` | 否 | 热 |

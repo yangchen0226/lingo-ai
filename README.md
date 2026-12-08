@@ -49,7 +49,7 @@
 ### 3. 访客定点批注、AI 评审与双语活体 PRD
 - **Closed Shadow DOM 悬浮工具栏**：访客在分享链接内即可切换手机视图、定点插图钉批注、查看 PRD 规范，或按 `⌘J` 直接向 AI 追问当前原型与 PRD 规则。
 - **评审收件箱 + AI 合理性分析**：访客批注实时推送给作者，AI 自动识别合理性、重复项、模糊描述及与 PRD 的冲突，并生成可直接粘贴给 Coding Agent 的修改提示词。
-- **双引擎 LLM 适配**：支持任意 OpenAI 兼容模型（DeepSeek / Qwen / GPT / NewAPI），流式 SSE 输出；未配置 API Key 时自动回退本地确定性规则引擎。
+- **双引擎 LLM 适配**：`LLM_MODEL` 默认 `deepseek-v4.1-flash`。支持 OpenAI 兼容接口与 SSE 流式输出，未配置 API Key 时使用本地确定性规则引擎。
 
 ### 4. 原生远程 MCP Server & Agent Skill（`Claude Code` / `Cursor` / `Codex`）
 - **开箱即用**：内置 Streamable HTTP MCP 端点 `/mcp`、一键可读的 `/skill.md` 和零依赖 stdio 桥接包 `lingo-mcp-bridge.mjs`。

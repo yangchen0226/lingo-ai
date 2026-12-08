@@ -7,7 +7,7 @@ import { getConfigValue } from './configService';
 import { DbAdapter, DbSession, getDb } from './db';
 import { checkDiskFreeze, getUserEffectiveQuota, EffectiveQuota } from './quotaService';
 import { ensurePanorama, sanitizeCardOffsets } from './requirements';
-import { generatePrdRules, ReviewPinRecord } from './aiService';
+import { regeneratePrdPreservingManual,savePrd } from './prdStore';
 import { extractAndAnalyzeUpload } from './zipEngine';
 
 export interface PublishInput {
@@ -92,6 +92,7 @@ async function prepareStagingClaim(
   const projectId = crypto.randomUUID();
   const finalDir = path.join(CONFIG.STORAGE_DIR, projectId, 'v1');
   let movedFrom = '';
+  const promptVersion=await getConfigValue<string>('ai.prompt_version');
   try {
   await db.transaction(async session => {
   if (db.engine === 'postgres') await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[user.id]);
@@ -172,11 +173,7 @@ async function prepareStagingClaim(
     ? metadataSource.scanDetail.filter((item: unknown) => item !== 'requirements_truncated')
     : [];
   await saveScan(session,projectId,1,staging.content_sha256,staging.scan_status || 'unknown',scanDetail, metadataSource?.riskScore ?? 0);
-  await session.run(
-    `INSERT INTO prd_documents (project_id, based_on_version, title, rules_json, updated_at)
-     VALUES (?, 1, ?, ?, ?)`,
-    [projectId, `${projectName} · PRD`, '[]', now]
-  );
+  await savePrd(session,projectId,1,`${projectName} · PRD`,{rules:[],markdownZh:'',markdownEn:'',generatedBy:'pending',tokenCost:0},promptVersion);
 
   await session.run(`UPDATE upload_stagings SET claimed_by = ? WHERE id = ?`, [user.id, stagingToken]);
   });
@@ -186,13 +183,8 @@ async function prepareStagingClaim(
     throw error;
   }
   if (!movedFrom) return null;
-  const version = await db.get('SELECT dom_digest_json, panorama_json, entry_file FROM project_versions WHERE project_id=? AND version_num=1',[projectId]);
   const project = await db.get('SELECT * FROM projects WHERE id=?',[projectId]);
-  const finalizePrd = async () => {
-    const rules = await generatePrdRules(project!.name,JSON.parse(version!.dom_digest_json),[],{userId:user.id,projectId,requirements:ensurePanorama(version!.panorama_json, version!.entry_file || 'index.html').requirements});
-    await db.run('UPDATE prd_documents SET rules_json=? WHERE project_id=? AND based_on_version=1',[JSON.stringify(rules),projectId]);
-    return rules.length;
-  };
+  const finalizePrd = () => regeneratePrdPreservingManual(db,project!,1);
   return {project:project!,finalizePrd};
 }
 
@@ -283,12 +275,12 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
     if (Number(count?.quota_used) >= quota!.maxVersionsPerProject) throw new Error('VERSION_QUOTA_EXCEEDED');
 
     const previous = await session.get('SELECT entry_file, panorama_json FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE', [active.id, active.current_version]);
-    const previousOffsets = previous && ensurePanorama(previous.panorama_json, previous.entry_file || 'index.html').cardOffsets;
-    let panorama = info.panorama;
-    if (previousOffsets) {
+    const previousLayout = previous && ensurePanorama(previous.panorama_json, previous.entry_file || 'index.html');
+    let panorama:ReturnType<typeof ensurePanorama> = info.panorama;
+    if (previousLayout) {
       const next = ensurePanorama(info.panorama, info.entryFile);
-      const carried = sanitizeCardOffsets(previousOffsets, new Set(next.nodes.map(node => node.id)), new Set(next.requirements.map(requirement => requirement.id)));
-      panorama = { ...next, ...(carried ? { cardOffsets: carried } : {}) };
+      const carried = sanitizeCardOffsets(previousLayout.cardOffsets, new Set(next.nodes.map(node => node.id)), new Set(next.requirements.map(requirement => requirement.id)));
+      panorama = { ...next, viewport:previousLayout.viewport, ...(carried ? { cardOffsets: carried } : {}) };
     }
 
     await session.run(
@@ -321,19 +313,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
     });
     } catch(error) { fs.rmSync(verDir,{recursive:true,force:true}); throw error; }
 
-    const finalizePrd = async () => {
-      const syncedPins = await db.query<ReviewPinRecord>(
-        `SELECT id, pin_index, page_path, author_name, content, status
-         FROM review_pins WHERE project_id = ? AND is_hidden = FALSE AND deleted_at IS NULL AND status = 'synced' ORDER BY pin_index ASC`,
-        [existing.id]
-      );
-      const rules = await generatePrdRules(existing.name, info.domDigest, syncedPins,{userId:user.id,projectId:existing.id,requirements:info.panorama.requirements});
-      await db.run(
-        `UPDATE prd_documents SET based_on_version = ?, rules_json = ?, updated_at = ? WHERE project_id = ? AND based_on_version <= ?`,
-        [nextVer, JSON.stringify(rules), now, existing.id,nextVer]
-      );
-      return rules.length;
-    };
+    const finalizePrd = () => regeneratePrdPreservingManual(db,existing,nextVer);
 
     const updatedRow = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [existing.id]);
     return { requiresAuth:false, project:updatedRow, version:nextVer, finalizePrd };

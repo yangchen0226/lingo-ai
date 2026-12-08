@@ -123,6 +123,12 @@ export interface PanoramaCardOffset {
 
 export type PanoramaCardOffsets = Record<string, PanoramaCardOffset>;
 
+export interface PanoramaViewport {
+  x: number;
+  y: number;
+  scale: number;
+}
+
 export interface ProjectTreePayload {
   projectId: string;
   version: number;
@@ -376,10 +382,20 @@ export interface ReviewPin {
   seenAt: number | null;
 }
 
+export interface WikiRetrievalStep {
+  id: string;
+  type: 'wiki_index' | 'wiki_search' | 'wiki_read' | 'wiki_links' | 'source_read';
+  label: string;
+  target?: string;
+  summary?: string;
+}
+
 export interface AiCitation {
+  type?: 'page' | 'rule' | 'pin' | 'wiki' | 'source';
   label: string;
   pagePath?: string;
   ruleCode?: string;
+  slug?: string;
 }
 
 export interface ReviewFinding {
@@ -420,6 +436,7 @@ export interface StreamReviewMeta {
 export interface StreamReviewDone {
   answer: string;
   thinking?: string;
+  steps?: WikiRetrievalStep[];
   citations: AiCitation[];
   findings: ReviewFinding[];
   meta?: StreamReviewMeta;
@@ -434,6 +451,7 @@ export interface StreamReviewError {
 
 export interface StreamReviewHandlers {
   onMeta?: (meta: StreamReviewMeta) => void;
+  onStep?: (step: WikiRetrievalStep) => void;
   onThinking?: (chunk: string) => void;
   onDelta?: (chunk: string) => void;
   onDone?: (result: StreamReviewDone) => void;
@@ -534,6 +552,7 @@ export interface ProjectDetail {
     edges: PanoramaEdge[];
     requirements?: PanoramaRequirement[];
     cardOffsets?: PanoramaCardOffsets;
+    viewport?: PanoramaViewport | null;
   };
   unreadPins: number;
   pins: ReviewPin[];
@@ -541,6 +560,11 @@ export interface ProjectDetail {
     basedOnVersion: number;
     title: string;
     rules: PrdRule[];
+    markdownZh?: string;
+    markdownEn?: string;
+    skillName?: string;
+    skillVersion?: string;
+    generatedBy?: string;
     updatedAt: number;
   };
   analytics: {
@@ -822,6 +846,34 @@ export const api = {
       Boolean(signal?.aborted) ||
       (typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError');
 
+    const normalizeWikiStep = (raw: unknown, fallbackIdx: number): WikiRetrievalStep | null => {
+      if (!isRecord(raw)) return null;
+      const type = raw.type;
+      if (
+        type !== 'wiki_index' &&
+        type !== 'wiki_search' &&
+        type !== 'wiki_read' &&
+        type !== 'wiki_links' &&
+        type !== 'source_read'
+      ) {
+        return null;
+      }
+      if (typeof raw.label !== 'string' || !raw.label.trim()) return null;
+      const id =
+        typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `step-${fallbackIdx}`;
+      return {
+        id,
+        type,
+        label: raw.label.trim(),
+        ...(typeof raw.target === 'string' && raw.target.trim()
+          ? { target: raw.target.trim() }
+          : {}),
+        ...(typeof raw.summary === 'string' && raw.summary.trim()
+          ? { summary: raw.summary.trim() }
+          : {})
+      };
+    };
+
     const normalizeDone = (raw: unknown): StreamReviewDone => {
       const obj = isRecord(raw) ? raw : {};
       const citations = Array.isArray(obj.citations)
@@ -834,10 +886,25 @@ export const api = {
             item => isRecord(item) && typeof item.zh === 'string' && typeof item.en === 'string'
           ) as unknown as ReviewFinding[])
         : [];
+      const rawSteps = Array.isArray(obj.steps)
+        ? obj.steps
+            .map((item, idx) => normalizeWikiStep(item, idx + 1))
+            .filter((item): item is WikiRetrievalStep => item !== null)
+        : [];
+      const steps: WikiRetrievalStep[] = [];
+      for (const st of rawSteps) {
+        const existingIdx = steps.findIndex(item => item.id === st.id);
+        if (existingIdx >= 0) {
+          steps[existingIdx] = st;
+        } else {
+          steps.push(st);
+        }
+      }
       const meta = isRecord(obj.meta) ? (obj.meta as StreamReviewMeta) : undefined;
       return {
         answer: typeof obj.answer === 'string' ? obj.answer : '',
         ...(typeof obj.thinking === 'string' ? { thinking: obj.thinking } : {}),
+        ...(steps.length > 0 ? { steps } : {}),
         citations,
         findings,
         ...(meta ? { meta } : {})
@@ -933,6 +1000,7 @@ export const api = {
     let terminated = false;
     let accumulatedAnswer = '';
     let accumulatedThinking = '';
+    const accumulatedSteps: WikiRetrievalStep[] = [];
     let lastMeta: StreamReviewMeta | undefined;
 
     const dispatchFrame = (rawFrame: string) => {
@@ -971,6 +1039,25 @@ export const api = {
         return;
       }
 
+      if (eventName === 'step') {
+        try {
+          const parsed = JSON.parse(rawData);
+          const step = normalizeWikiStep(parsed, accumulatedSteps.length + 1);
+          if (step) {
+            const existingIdx = accumulatedSteps.findIndex(item => item.id === step.id);
+            if (existingIdx >= 0) {
+              accumulatedSteps[existingIdx] = step;
+            } else {
+              accumulatedSteps.push(step);
+            }
+            handlers.onStep?.(step);
+          }
+        } catch {
+          // Ignore malformed step frame
+        }
+        return;
+      }
+
       if (eventName === 'thinking') {
         const chunk = extractChunkText(rawData);
         if (chunk) {
@@ -1001,6 +1088,9 @@ export const api = {
           if (!done.thinking && accumulatedThinking) {
             done.thinking = accumulatedThinking;
           }
+          if ((!done.steps || done.steps.length === 0) && accumulatedSteps.length > 0) {
+            done.steps = [...accumulatedSteps];
+          }
           if (!done.meta && lastMeta) {
             done.meta = lastMeta;
           }
@@ -1009,6 +1099,7 @@ export const api = {
           handlers.onDone?.({
             answer: accumulatedAnswer,
             ...(accumulatedThinking ? { thinking: accumulatedThinking } : {}),
+            ...(accumulatedSteps.length > 0 ? { steps: [...accumulatedSteps] } : {}),
             citations: lastMeta?.citations || [],
             findings: [],
             ...(lastMeta ? { meta: lastMeta } : {})
@@ -1041,6 +1132,17 @@ export const api = {
       }
     };
 
+    let pendingCr = false;
+    const normalizeSseChunk = (chunk: string, flush: boolean): string => {
+      let text = (pendingCr ? '\r' : '') + chunk;
+      pendingCr = false;
+      if (!flush && text.endsWith('\r')) {
+        pendingCr = true;
+        text = text.slice(0, -1);
+      }
+      return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    };
+
     try {
       while (!terminated) {
         const { done, value } = await reader.read();
@@ -1049,7 +1151,7 @@ export const api = {
           reader.cancel().catch(() => {});
           return { aborted: true };
         }
-        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+        buffer += normalizeSseChunk(decoder.decode(value, { stream: true }), false);
         let sepIdx = buffer.indexOf('\n\n');
         while (sepIdx !== -1) {
           const frame = buffer.slice(0, sepIdx);
@@ -1062,9 +1164,9 @@ export const api = {
       }
 
       if (!terminated && !signal?.aborted) {
-        const trailing = decoder.decode();
+        const trailing = normalizeSseChunk(decoder.decode(), true);
         if (trailing) {
-          buffer = (buffer + trailing).replace(/\r\n/g, '\n');
+          buffer += trailing;
         }
         if (buffer.trim()) {
           for (const frame of buffer.split('\n\n')) {
@@ -1080,6 +1182,7 @@ export const api = {
           handlers.onDone?.({
             answer: accumulatedAnswer,
             ...(accumulatedThinking ? { thinking: accumulatedThinking } : {}),
+            ...(accumulatedSteps.length > 0 ? { steps: [...accumulatedSteps] } : {}),
             citations: lastMeta?.citations || [],
             findings: [],
             meta: { ...(lastMeta || {}), interrupted: true }
@@ -1109,26 +1212,45 @@ export const api = {
       method: 'POST'
     }),
 
-  updatePrd: (projectId: string, rules: PrdRule[], title?: string) =>
+  updatePrd: (
+    projectId: string,
+    rules?: PrdRule[],
+    title?: string,
+    extra?: { markdownZh?: string; markdownEn?: string }
+  ) =>
     reqJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/prd`, {
       method: 'PATCH',
-      body: JSON.stringify({ rules, title })
+      body: JSON.stringify({
+        ...(rules !== undefined ? { rules } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(extra?.markdownZh !== undefined ? { markdownZh: extra.markdownZh } : {}),
+        ...(extra?.markdownEn !== undefined ? { markdownEn: extra.markdownEn } : {})
+      })
     }),
 
   updatePanoramaLayout: (
     projectId: string,
-    cardOffsets: PanoramaCardOffsets,
-    version?: number
+    patch: {
+      cardOffsets?: PanoramaCardOffsets;
+      viewport?: PanoramaViewport | null;
+      version?: number;
+    }
   ) => {
-    const body = JSON.stringify({
-      cardOffsets,
-      ...(version !== undefined ? { version } : {})
-    });
+    const payload: Record<string, unknown> = {};
+    if (patch.cardOffsets !== undefined) payload.cardOffsets = patch.cardOffsets;
+    if (patch.viewport !== undefined) payload.viewport = patch.viewport;
+    if (patch.version !== undefined) payload.version = patch.version;
+    const body = JSON.stringify(payload);
     const bodyBytes =
       typeof TextEncoder !== 'undefined'
         ? new TextEncoder().encode(body).byteLength
         : body.length * 3;
-    return reqJson<{ ok: boolean; version: number; cardOffsets: PanoramaCardOffsets }>(
+    return reqJson<{
+      ok: boolean;
+      version: number;
+      cardOffsets: PanoramaCardOffsets;
+      viewport?: PanoramaViewport | null;
+    }>(
       `/api/projects/${encodeURIComponent(projectId)}/panorama-layout`,
       {
         method: 'PATCH',

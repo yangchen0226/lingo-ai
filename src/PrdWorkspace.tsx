@@ -2,12 +2,18 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PrdRule } from './api';
 import { I18N, Lang } from './i18n';
 import { Icon } from './Icons';
+import { extractMarkdownH2Headings, SafeMarkdown } from './SafeMarkdown';
 import './prd-workspace.css';
 
 export interface PrdWorkspaceProps {
   projectName: string;
   basedOnVersion: number;
   rules: PrdRule[];
+  markdownZh?: string;
+  markdownEn?: string;
+  skillName?: string;
+  skillVersion?: string;
+  generatedBy?: string;
   pageOptions: Array<{ path: string; title: string }>;
   lang: Lang;
   editingRuleId: string | null;
@@ -20,6 +26,7 @@ export interface PrdWorkspaceProps {
   onStartAddRule: () => void;
   onCancelEdit: () => void;
   onSaveRuleEdit: () => void;
+  onSaveMarkdown?: (markdown: string, lang: Lang) => Promise<boolean> | void;
   onRequestDeleteRule: (ruleId: string) => void;
   onRequestRegenerate: () => void;
   onExportMd: () => void;
@@ -85,6 +92,11 @@ export function PrdWorkspace({
   projectName,
   basedOnVersion,
   rules,
+  markdownZh,
+  markdownEn,
+  skillName,
+  skillVersion,
+  generatedBy,
   pageOptions,
   lang,
   editingRuleId,
@@ -97,6 +109,7 @@ export function PrdWorkspace({
   onStartAddRule,
   onCancelEdit,
   onSaveRuleEdit,
+  onSaveMarkdown,
   onRequestDeleteRule,
   onRequestRegenerate,
   onExportMd,
@@ -104,6 +117,35 @@ export function PrdWorkspace({
 }: PrdWorkspaceProps) {
   const t = I18N[lang];
   const isZh = lang === 'zh';
+
+  const displayedMarkdownLang: Lang = useMemo(() => {
+    if (isZh) return markdownZh?.trim() ? 'zh' : 'en';
+    return markdownEn?.trim() ? 'en' : 'zh';
+  }, [isZh, markdownZh, markdownEn]);
+
+  const activeMarkdown = useMemo(() => {
+    const raw = isZh ? markdownZh || markdownEn || '' : markdownEn || markdownZh || '';
+    return raw.trim();
+  }, [isZh, markdownZh, markdownEn]);
+  const hasFullDoc = activeMarkdown.length > 0;
+
+  const [viewMode, setViewMode] = useState<'document' | 'rules'>(() =>
+    hasFullDoc ? 'document' : 'rules'
+  );
+  const [editingMarkdown, setEditingMarkdown] = useState(false);
+  const [editingMarkdownLang, setEditingMarkdownLang] = useState<Lang>(displayedMarkdownLang);
+  const [editingBaseMarkdown, setEditingBaseMarkdown] = useState('');
+  const [editingBaseVersion, setEditingBaseVersion] = useState<number>(basedOnVersion);
+  const [markdownDraft, setMarkdownDraft] = useState('');
+  const [markdownStaleConflict, setMarkdownStaleConflict] = useState(false);
+  const [markdownPreviewTab, setMarkdownPreviewTab] = useState<'write' | 'preview'>('write');
+  const [activeTocId, setActiveTocId] = useState<string | null>(null);
+  const prevHasFullDocRef = useRef(hasFullDoc);
+
+  const persistedForEditingLang = useMemo(() => {
+    const raw = editingMarkdownLang === 'zh' ? markdownZh || '' : markdownEn || '';
+    return raw.trim();
+  }, [editingMarkdownLang, markdownZh, markdownEn]);
 
   const [query, setQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<string>(FILTER_ALL);
@@ -118,6 +160,67 @@ export function PrdWorkspace({
   const scrollRafRef = useRef<number | null>(null);
   const outlineLockIdRef = useRef<string | null>(null);
   const outlineLockUntilRef = useRef<number>(0);
+
+  const docTocItems = useMemo(
+    () => extractMarkdownH2Headings(activeMarkdown, 'prd-doc-h2'),
+    [activeMarkdown]
+  );
+
+  useEffect(() => {
+    const prevHad = prevHasFullDocRef.current;
+    prevHasFullDocRef.current = hasFullDoc;
+    if (!hasFullDoc) {
+      setViewMode('rules');
+      setEditingMarkdown(false);
+      setMarkdownStaleConflict(false);
+    } else if (!prevHad && !editingRuleId) {
+      setViewMode('document');
+    }
+  }, [hasFullDoc, editingRuleId]);
+
+  useEffect(() => {
+    if (!editingMarkdown) return;
+    const revChanged =
+      persistedForEditingLang !== editingBaseMarkdown || basedOnVersion !== editingBaseVersion;
+    if (!revChanged) {
+      setMarkdownStaleConflict(false);
+      return;
+    }
+    if (markdownDraft.trim() === editingBaseMarkdown.trim()) {
+      setMarkdownDraft(persistedForEditingLang);
+      setEditingBaseMarkdown(persistedForEditingLang);
+      setEditingBaseVersion(basedOnVersion);
+      setMarkdownStaleConflict(false);
+    } else {
+      setMarkdownStaleConflict(true);
+    }
+  }, [
+    editingMarkdown,
+    persistedForEditingLang,
+    editingBaseMarkdown,
+    basedOnVersion,
+    editingBaseVersion,
+    markdownDraft
+  ]);
+
+  useEffect(() => {
+    if (editingRuleId) {
+      setViewMode('rules');
+      setEditingMarkdown(false);
+    }
+  }, [editingRuleId]);
+
+  useEffect(() => {
+    if (docTocItems.length === 0) {
+      setActiveTocId(null);
+      return;
+    }
+    setActiveTocId(prev =>
+      prev && docTocItems.some(item => item.id === prev) ? prev : docTocItems[0].id
+    );
+  }, [docTocItems]);
+
+  const effectiveViewMode: 'document' | 'rules' = hasFullDoc ? viewMode : 'rules';
 
   const pageTitleMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -354,12 +457,117 @@ export function PrdWorkspace({
     [triggerPulse]
   );
 
+  const handleJumpTocHeading = useCallback((headingId: string) => {
+    outlineLockIdRef.current = headingId;
+    outlineLockUntilRef.current = Date.now() + OUTLINE_SCROLL_LOCK_MS;
+    setActiveTocId(headingId);
+    const targetEl = typeof document !== 'undefined' ? document.getElementById(headingId) : null;
+    const container = bodyRef.current;
+    if (targetEl) {
+      if (container && container.scrollHeight > container.clientHeight + 2) {
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = targetEl.getBoundingClientRect();
+        const nextTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
+        container.scrollTo({ top: nextTop, behavior: 'smooth' });
+      } else {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  }, []);
+
+  const handleStartEditMarkdown = useCallback(() => {
+    if (prdSaving) return;
+    setEditingMarkdownLang(displayedMarkdownLang);
+    setEditingBaseMarkdown(activeMarkdown);
+    setEditingBaseVersion(basedOnVersion);
+    setMarkdownDraft(activeMarkdown);
+    setMarkdownStaleConflict(false);
+    setMarkdownPreviewTab('write');
+    setEditingMarkdown(true);
+    bodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [activeMarkdown, basedOnVersion, displayedMarkdownLang, prdSaving]);
+
+  const handleReloadLatestMarkdown = useCallback(() => {
+    setMarkdownDraft(persistedForEditingLang);
+    setEditingBaseMarkdown(persistedForEditingLang);
+    setEditingBaseVersion(basedOnVersion);
+    setMarkdownStaleConflict(false);
+  }, [basedOnVersion, persistedForEditingLang]);
+
+  const handleCancelEditMarkdown = useCallback(() => {
+    if (prdSaving) return;
+    setEditingMarkdown(false);
+    setMarkdownStaleConflict(false);
+    setMarkdownPreviewTab('write');
+  }, [prdSaving]);
+
+  const handleSaveMarkdownDoc = useCallback(async () => {
+    if (prdSaving || !onSaveMarkdown) return;
+    const trimmed = markdownDraft.trim();
+    if (!trimmed) return;
+    const ok = await onSaveMarkdown(trimmed, editingMarkdownLang);
+    if (ok !== false) {
+      setEditingBaseMarkdown(trimmed);
+      setEditingBaseVersion(basedOnVersion);
+      setMarkdownStaleConflict(false);
+      setEditingMarkdown(false);
+      setMarkdownPreviewTab('write');
+    }
+  }, [basedOnVersion, editingMarkdownLang, markdownDraft, onSaveMarkdown, prdSaving]);
+
+  const handleMarkdownKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void handleSaveMarkdownDoc();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      handleCancelEditMarkdown();
+    }
+  };
+
   const handleBodyScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const container = bodyRef.current;
-      if (!container || filteredRules.length === 0) return;
+      if (!container) return;
+
+      if (effectiveViewMode === 'document') {
+        if (editingMarkdown || docTocItems.length === 0) return;
+        if (outlineLockIdRef.current && Date.now() < outlineLockUntilRef.current) {
+          const lockedId = outlineLockIdRef.current;
+          if (docTocItems.some(item => item.id === lockedId)) {
+            setActiveTocId(prev => (prev === lockedId ? prev : lockedId));
+            return;
+          }
+        } else {
+          outlineLockIdRef.current = null;
+        }
+
+        let candidateId = docTocItems[0].id;
+        const isAtBottom =
+          container.scrollTop > 0 &&
+          container.scrollTop + container.clientHeight >= container.scrollHeight - 8;
+        if (isAtBottom) {
+          candidateId = docTocItems[docTocItems.length - 1].id;
+        } else {
+          const topAnchor = container.getBoundingClientRect().top + 72;
+          for (const item of docTocItems) {
+            const node = document.getElementById(item.id);
+            if (!node) continue;
+            if (node.getBoundingClientRect().top <= topAnchor) {
+              candidateId = item.id;
+            } else {
+              break;
+            }
+          }
+        }
+        setActiveTocId(prev => (prev === candidateId ? prev : candidateId));
+        return;
+      }
+
+      if (filteredRules.length === 0) return;
 
       if (outlineLockIdRef.current && Date.now() < outlineLockUntilRef.current) {
         const lockedId = outlineLockIdRef.current;
@@ -392,7 +600,7 @@ export function PrdWorkspace({
       }
       setActiveOutlineId(prev => (prev === candidateId ? prev : candidateId));
     });
-  }, [filteredRules]);
+  }, [docTocItems, editingMarkdown, effectiveViewMode, filteredRules]);
 
   const handleEditorKeyDown = (e: React.KeyboardEvent) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -431,6 +639,16 @@ export function PrdWorkspace({
     ? `${rules.length} 条规范`
     : `${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}`;
 
+  const chaptersCountText = isZh
+    ? `${docTocItems.length} 章节`
+    : `${docTocItems.length} ${docTocItems.length === 1 ? 'section' : 'sections'}`;
+
+  const skillBadgeLabel = skillName
+    ? `PRD Skill · ${skillName}${skillVersion ? ` v${skillVersion}` : ''}`
+    : hasFullDoc
+      ? 'PRD Skill · prd-writer'
+      : null;
+
   return (
     <section
       className="lg-doc-shell"
@@ -443,51 +661,101 @@ export function PrdWorkspace({
             {projectName}
           </h2>
           <span className="lg-doc-ver-badge">v{basedOnVersion}</span>
-          <span className="lg-doc-stat-pill">{rulesCountText}</span>
-        </div>
-
-        <div className="lg-doc-search">
-          <SearchIcon />
-          <input
-            type="search"
-            className="lg-doc-search-input"
-            value={query}
-            placeholder={
-              isZh
-                ? '搜索编号、标题、描述或页面…'
-                : 'Search code, title, spec, or page…'
-            }
-            aria-label={isZh ? '搜索 PRD 规范' : 'Search PRD rules'}
-            onChange={e => setQuery(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Escape' && query) {
-                e.stopPropagation();
-                setQuery('');
-              }
-            }}
-          />
-          {query && (
-            <button
-              type="button"
-              className="lg-doc-search-clear"
-              aria-label={isZh ? '清空搜索' : 'Clear search'}
-              onClick={() => setQuery('')}
+          <span className="lg-doc-stat-pill">
+            {effectiveViewMode === 'document' && docTocItems.length > 0
+              ? chaptersCountText
+              : rulesCountText}
+          </span>
+          {hasFullDoc && (
+            <div
+              className="lg-doc-view-switch"
+              role="tablist"
+              aria-label={isZh ? 'PRD 视图模式' : 'PRD view mode'}
             >
-              <Icon name="close" size={12} />
-            </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveViewMode === 'document'}
+                className={`lg-doc-view-tab ${effectiveViewMode === 'document' ? 'active' : ''}`}
+                onClick={() => {
+                  setViewMode('document');
+                }}
+              >
+                {t.prdViewFull}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveViewMode === 'rules'}
+                className={`lg-doc-view-tab ${effectiveViewMode === 'rules' ? 'active' : ''}`}
+                onClick={() => {
+                  setViewMode('rules');
+                }}
+              >
+                {t.prdViewRules}
+              </button>
+            </div>
           )}
         </div>
 
+        {effectiveViewMode === 'rules' && (
+          <div className="lg-doc-search">
+            <SearchIcon />
+            <input
+              type="search"
+              className="lg-doc-search-input"
+              value={query}
+              placeholder={
+                isZh
+                  ? '搜索编号、标题、描述或页面…'
+                  : 'Search code, title, spec, or page…'
+              }
+              aria-label={isZh ? '搜索 PRD 规范' : 'Search PRD rules'}
+              onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && query) {
+                  e.stopPropagation();
+                  setQuery('');
+                }
+              }}
+            />
+            {query && (
+              <button
+                type="button"
+                className="lg-doc-search-clear"
+                aria-label={isZh ? '清空搜索' : 'Clear search'}
+                onClick={() => setQuery('')}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="lg-doc-toolbar-actions">
-          <button
-            type="button"
-            className="lg-doc-btn primary"
-            disabled={prdSaving || editingRuleId === '__new__'}
-            onClick={onStartAddRule}
-          >
-            <Icon name="plus" size={13} />
-            <span>{t.addRule}</span>
-          </button>
+          {effectiveViewMode === 'document' ? (
+            onSaveMarkdown && (
+              <button
+                type="button"
+                className="lg-doc-btn primary"
+                disabled={prdSaving || editingMarkdown}
+                onClick={handleStartEditMarkdown}
+              >
+                <Icon name="edit" size={13} />
+                <span>{t.prdEditMarkdown}</span>
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="lg-doc-btn primary"
+              disabled={prdSaving || editingRuleId === '__new__'}
+              onClick={onStartAddRule}
+            >
+              <Icon name="plus" size={13} />
+              <span>{t.addRule}</span>
+            </button>
+          )}
           <button
             type="button"
             className="lg-doc-btn glass"
@@ -495,7 +763,7 @@ export function PrdWorkspace({
             onClick={onRequestRegenerate}
           >
             <Icon name="refresh" size={13} />
-            <span>{t.regeneratePrd}</span>
+            <span>{effectiveViewMode === 'document' ? t.prdRegenerateFull : t.regeneratePrd}</span>
           </button>
           <button
             type="button"
@@ -503,203 +771,449 @@ export function PrdWorkspace({
             onClick={onExportMd}
           >
             <Icon name="download" size={13} />
-            <span>{t.exportMd}</span>
+            <span>{effectiveViewMode === 'document' ? t.prdExportMarkdown : t.exportMd}</span>
           </button>
         </div>
       </header>
 
-      {/* ==================== Tablet / Mobile Horizontal Filter Strip ==================== */}
-      <div
-        className="lg-doc-mobile-filters"
-        role="region"
-        aria-label={isZh ? '按来源筛选' : 'Filter by source'}
-      >
-        <button
-          type="button"
-          className={`lg-doc-chip ${activeFilter === FILTER_ALL ? 'active' : ''}`}
-          aria-pressed={activeFilter === FILTER_ALL}
-          onClick={() => setActiveFilter(FILTER_ALL)}
+      {/* ==================== Tablet / Mobile Horizontal Filter / Chapter Strip ==================== */}
+      {effectiveViewMode === 'document' ? (
+        docTocItems.length > 0 && !editingMarkdown && (
+          <div
+            className="lg-doc-mobile-filters"
+            role="region"
+            aria-label={t.prdTocHeading}
+          >
+            {docTocItems.map(item => (
+              <button
+                key={item.id}
+                type="button"
+                className={`lg-doc-chip ${activeTocId === item.id ? 'active' : ''}`}
+                onClick={() => handleJumpTocHeading(item.id)}
+              >
+                <span>{item.text}</span>
+              </button>
+            ))}
+          </div>
+        )
+      ) : (
+        <div
+          className="lg-doc-mobile-filters"
+          role="region"
+          aria-label={isZh ? '按来源筛选' : 'Filter by source'}
         >
-          <span>{isZh ? '全部规范' : 'All rules'}</span>
-          <span className="lg-doc-chip-count">{rules.length}</span>
-        </button>
-
-        {counts.reviewSync > 0 && (
           <button
             type="button"
-            className={`lg-doc-chip ${activeFilter === FILTER_REVIEW_SYNC ? 'active' : ''}`}
-            aria-pressed={activeFilter === FILTER_REVIEW_SYNC}
-            onClick={() => setActiveFilter(FILTER_REVIEW_SYNC)}
+            className={`lg-doc-chip ${activeFilter === FILTER_ALL ? 'active' : ''}`}
+            aria-pressed={activeFilter === FILTER_ALL}
+            onClick={() => setActiveFilter(FILTER_ALL)}
           >
-            <span>{t.tagSync}</span>
-            <span className="lg-doc-chip-count">{counts.reviewSync}</span>
+            <span>{isZh ? '全部规范' : 'All rules'}</span>
+            <span className="lg-doc-chip-count">{rules.length}</span>
           </button>
-        )}
 
-        {counts.manual > 0 && (
-          <button
-            type="button"
-            className={`lg-doc-chip ${activeFilter === FILTER_MANUAL ? 'active' : ''}`}
-            aria-pressed={activeFilter === FILTER_MANUAL}
-            onClick={() => setActiveFilter(FILTER_MANUAL)}
-          >
-            <span>{t.manualBadge}</span>
-            <span className="lg-doc-chip-count">{counts.manual}</span>
-          </button>
-        )}
-
-        {pageFilterItems.map(page => {
-          const key = `${PAGE_FILTER_PREFIX}${page.path}`;
-          const isActive = activeFilter === key;
-          return (
+          {counts.reviewSync > 0 && (
             <button
-              key={page.path}
               type="button"
-              className={`lg-doc-chip ${isActive ? 'active' : ''}`}
-              aria-pressed={isActive}
-              title={page.path}
-              onClick={() => setActiveFilter(key)}
+              className={`lg-doc-chip ${activeFilter === FILTER_REVIEW_SYNC ? 'active' : ''}`}
+              aria-pressed={activeFilter === FILTER_REVIEW_SYNC}
+              onClick={() => setActiveFilter(FILTER_REVIEW_SYNC)}
             >
-              <span>{page.title}</span>
-              <span className="lg-doc-chip-count">{page.count}</span>
+              <span>{t.tagSync}</span>
+              <span className="lg-doc-chip-count">{counts.reviewSync}</span>
             </button>
-          );
-        })}
-      </div>
+          )}
+
+          {counts.manual > 0 && (
+            <button
+              type="button"
+              className={`lg-doc-chip ${activeFilter === FILTER_MANUAL ? 'active' : ''}`}
+              aria-pressed={activeFilter === FILTER_MANUAL}
+              onClick={() => setActiveFilter(FILTER_MANUAL)}
+            >
+              <span>{t.manualBadge}</span>
+              <span className="lg-doc-chip-count">{counts.manual}</span>
+            </button>
+          )}
+
+          {pageFilterItems.map(page => {
+            const key = `${PAGE_FILTER_PREFIX}${page.path}`;
+            const isActive = activeFilter === key;
+            return (
+              <button
+                key={page.path}
+                type="button"
+                className={`lg-doc-chip ${isActive ? 'active' : ''}`}
+                aria-pressed={isActive}
+                title={page.path}
+                onClick={() => setActiveFilter(key)}
+              >
+                <span>{page.title}</span>
+                <span className="lg-doc-chip-count">{page.count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* ==================== Two-Column Split Workspace ==================== */}
       <div className="lg-doc-split">
         {/* Left Column: Independent Light Frosted Glass Rail */}
         <aside
           className="lg-doc-rail"
-          aria-label={isZh ? '规范筛选与大纲' : 'Spec filters and outline'}
+          aria-label={
+            effectiveViewMode === 'document'
+              ? t.prdTocHeading
+              : isZh
+                ? '规范筛选与大纲'
+                : 'Spec filters and outline'
+          }
         >
-          <div className="lg-doc-rail-section">
-            <div className="lg-doc-rail-heading">
-              <span>{isZh ? '按来源筛选' : 'Filter'}</span>
-            </div>
-
-            <button
-              type="button"
-              className={`lg-doc-nav-item ${activeFilter === FILTER_ALL ? 'active' : ''}`}
-              aria-pressed={activeFilter === FILTER_ALL}
-              onClick={() => setActiveFilter(FILTER_ALL)}
-            >
-              <span className="lg-doc-nav-label">
-                <span className="lg-doc-nav-text">{isZh ? '全部规范' : 'All rules'}</span>
-              </span>
-              <span className="lg-doc-nav-count">{rules.length}</span>
-            </button>
-
-            {counts.reviewSync > 0 && (
-              <button
-                type="button"
-                className={`lg-doc-nav-item ${activeFilter === FILTER_REVIEW_SYNC ? 'active' : ''}`}
-                aria-pressed={activeFilter === FILTER_REVIEW_SYNC}
-                onClick={() => setActiveFilter(FILTER_REVIEW_SYNC)}
-              >
-                <span className="lg-doc-nav-label">
-                  <span className="lg-doc-dot sync" aria-hidden="true" />
-                  <span className="lg-doc-nav-text">{t.tagSync}</span>
-                </span>
-                <span className="lg-doc-nav-count">{counts.reviewSync}</span>
-              </button>
-            )}
-
-            {counts.manual > 0 && (
-              <button
-                type="button"
-                className={`lg-doc-nav-item ${activeFilter === FILTER_MANUAL ? 'active' : ''}`}
-                aria-pressed={activeFilter === FILTER_MANUAL}
-                onClick={() => setActiveFilter(FILTER_MANUAL)}
-              >
-                <span className="lg-doc-nav-label">
-                  <span className="lg-doc-dot manual" aria-hidden="true" />
-                  <span className="lg-doc-nav-text">{t.manualBadge}</span>
-                </span>
-                <span className="lg-doc-nav-count">{counts.manual}</span>
-              </button>
-            )}
-
-            {pageFilterItems.length > 0 && (
-              <>
-                <div className="lg-doc-rail-sublabel">
-                  {isZh ? '原型页面' : 'Prototype Pages'}
+          {effectiveViewMode === 'document' ? (
+            <>
+              <div className="lg-doc-rail-section">
+                <div className="lg-doc-rail-heading">
+                  <span>{t.prdTocHeading}</span>
+                  <span className="lg-doc-rail-heading-count">{docTocItems.length}</span>
                 </div>
-                {pageFilterItems.map(page => {
-                  const key = `${PAGE_FILTER_PREFIX}${page.path}`;
-                  const isActive = activeFilter === key;
-                  return (
+
+                {docTocItems.length === 0 ? (
+                  <p className="lg-doc-outline-empty">{t.prdTocEmpty}</p>
+                ) : (
+                  <nav className="lg-doc-outline-list" aria-label={t.prdTocHeading}>
+                    {docTocItems.map((item, idx) => {
+                      const isActive = activeTocId === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`lg-doc-outline-item lg-doc-toc-item ${isActive ? 'active' : ''}`}
+                          title={item.text}
+                          onClick={() => {
+                            if (editingMarkdown) setEditingMarkdown(false);
+                            handleJumpTocHeading(item.id);
+                          }}
+                        >
+                          <span className="lg-doc-outline-code">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span className="lg-doc-outline-title">{item.text}</span>
+                        </button>
+                      );
+                    })}
+                  </nav>
+                )}
+              </div>
+
+              {pageFilterItems.length > 0 && (
+                <div className="lg-doc-rail-section">
+                  <div className="lg-doc-rail-heading">
+                    <span>{isZh ? '关联原型页面' : 'Prototype Pages'}</span>
+                    <span className="lg-doc-rail-heading-count">{pageFilterItems.length}</span>
+                  </div>
+                  {pageFilterItems.map(page => (
                     <button
                       key={page.path}
                       type="button"
-                      className={`lg-doc-nav-item ${isActive ? 'active' : ''}`}
-                      aria-pressed={isActive}
+                      className="lg-doc-nav-item"
                       title={`${page.title} (${page.path})`}
-                      onClick={() => setActiveFilter(key)}
+                      onClick={() => onJumpSourcePage(page.path)}
                     >
                       <span className="lg-doc-nav-label">
                         <span className="lg-doc-dot page" aria-hidden="true" />
                         <span className="lg-doc-nav-text">{page.title}</span>
                       </span>
-                      <span className={`lg-doc-nav-count ${page.count === 0 ? 'zero' : ''}`}>
-                        {page.count}
-                      </span>
+                      <Icon name="external" size={11} />
                     </button>
-                  );
-                })}
-              </>
-            )}
-          </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="lg-doc-rail-section">
+                <div className="lg-doc-rail-heading">
+                  <span>{isZh ? '按来源筛选' : 'Filter'}</span>
+                </div>
 
-          <div className="lg-doc-rail-section">
-            <div className="lg-doc-rail-heading">
-              <span>{isZh ? '规范大纲' : 'Outline'}</span>
-              <span className="lg-doc-rail-heading-count">{filteredRules.length}</span>
-            </div>
+                <button
+                  type="button"
+                  className={`lg-doc-nav-item ${activeFilter === FILTER_ALL ? 'active' : ''}`}
+                  aria-pressed={activeFilter === FILTER_ALL}
+                  onClick={() => setActiveFilter(FILTER_ALL)}
+                >
+                  <span className="lg-doc-nav-label">
+                    <span className="lg-doc-nav-text">{isZh ? '全部规范' : 'All rules'}</span>
+                  </span>
+                  <span className="lg-doc-nav-count">{rules.length}</span>
+                </button>
 
-            {filteredRules.length === 0 ? (
-              <p className="lg-doc-outline-empty">
-                {isZh ? '暂无匹配条目' : 'No matching items'}
-              </p>
-            ) : (
-              <nav
-                className="lg-doc-outline-list"
-                aria-label={isZh ? '规范大纲目录' : 'Specification outline'}
-              >
-                {filteredRules.map(rule => {
-                  const title = isZh
-                    ? rule.titleZh || rule.titleEn
-                    : rule.titleEn || rule.titleZh;
-                  const codeLabel = formatRuleCode(rule.code);
-                  const isActive = activeOutlineId === rule.id;
-                  return (
-                    <button
-                      key={rule.id}
-                      type="button"
-                      className={`lg-doc-outline-item ${isActive ? 'active' : ''}`}
-                      title={`${codeLabel} · ${title}`}
-                      onClick={() => handleJumpOutline(rule.id)}
-                    >
-                      <span className="lg-doc-outline-code">{codeLabel}</span>
-                      <span className="lg-doc-outline-sep" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="lg-doc-outline-title">{title}</span>
-                    </button>
-                  );
-                })}
-              </nav>
-            )}
-          </div>
+                {counts.reviewSync > 0 && (
+                  <button
+                    type="button"
+                    className={`lg-doc-nav-item ${activeFilter === FILTER_REVIEW_SYNC ? 'active' : ''}`}
+                    aria-pressed={activeFilter === FILTER_REVIEW_SYNC}
+                    onClick={() => setActiveFilter(FILTER_REVIEW_SYNC)}
+                  >
+                    <span className="lg-doc-nav-label">
+                      <span className="lg-doc-dot sync" aria-hidden="true" />
+                      <span className="lg-doc-nav-text">{t.tagSync}</span>
+                    </span>
+                    <span className="lg-doc-nav-count">{counts.reviewSync}</span>
+                  </button>
+                )}
+
+                {counts.manual > 0 && (
+                  <button
+                    type="button"
+                    className={`lg-doc-nav-item ${activeFilter === FILTER_MANUAL ? 'active' : ''}`}
+                    aria-pressed={activeFilter === FILTER_MANUAL}
+                    onClick={() => setActiveFilter(FILTER_MANUAL)}
+                  >
+                    <span className="lg-doc-nav-label">
+                      <span className="lg-doc-dot manual" aria-hidden="true" />
+                      <span className="lg-doc-nav-text">{t.manualBadge}</span>
+                    </span>
+                    <span className="lg-doc-nav-count">{counts.manual}</span>
+                  </button>
+                )}
+
+                {pageFilterItems.length > 0 && (
+                  <>
+                    <div className="lg-doc-rail-sublabel">
+                      {isZh ? '原型页面' : 'Prototype Pages'}
+                    </div>
+                    {pageFilterItems.map(page => {
+                      const key = `${PAGE_FILTER_PREFIX}${page.path}`;
+                      const isActive = activeFilter === key;
+                      return (
+                        <button
+                          key={page.path}
+                          type="button"
+                          className={`lg-doc-nav-item ${isActive ? 'active' : ''}`}
+                          aria-pressed={isActive}
+                          title={`${page.title} (${page.path})`}
+                          onClick={() => setActiveFilter(key)}
+                        >
+                          <span className="lg-doc-nav-label">
+                            <span className="lg-doc-dot page" aria-hidden="true" />
+                            <span className="lg-doc-nav-text">{page.title}</span>
+                          </span>
+                          <span className={`lg-doc-nav-count ${page.count === 0 ? 'zero' : ''}`}>
+                            {page.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+
+              <div className="lg-doc-rail-section">
+                <div className="lg-doc-rail-heading">
+                  <span>{isZh ? '规范大纲' : 'Outline'}</span>
+                  <span className="lg-doc-rail-heading-count">{filteredRules.length}</span>
+                </div>
+
+                {filteredRules.length === 0 ? (
+                  <p className="lg-doc-outline-empty">
+                    {isZh ? '暂无匹配条目' : 'No matching items'}
+                  </p>
+                ) : (
+                  <nav
+                    className="lg-doc-outline-list"
+                    aria-label={isZh ? '规范大纲目录' : 'Specification outline'}
+                  >
+                    {filteredRules.map(rule => {
+                      const title = isZh
+                        ? rule.titleZh || rule.titleEn
+                        : rule.titleEn || rule.titleZh;
+                      const codeLabel = formatRuleCode(rule.code);
+                      const isActive = activeOutlineId === rule.id;
+                      return (
+                        <button
+                          key={rule.id}
+                          type="button"
+                          className={`lg-doc-outline-item ${isActive ? 'active' : ''}`}
+                          title={`${codeLabel} · ${title}`}
+                          onClick={() => handleJumpOutline(rule.id)}
+                        >
+                          <span className="lg-doc-outline-code">{codeLabel}</span>
+                          <span className="lg-doc-outline-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="lg-doc-outline-title">{title}</span>
+                        </button>
+                      );
+                    })}
+                  </nav>
+                )}
+              </div>
+            </>
+          )}
         </aside>
 
-        {/* Right Column: Centered Floating White Rule Card Feed */}
+        {/* Right Column: Full Engineering PRD Document OR Structured Rule Card Feed */}
         <div
           className="lg-doc-body"
           ref={bodyRef}
           onScroll={handleBodyScroll}
         >
+          {effectiveViewMode === 'document' ? (
+            <div className="lg-doc-feed lg-doc-feed-full">
+              {editingMarkdown ? (
+                <div className="lg-doc-md-editor" onKeyDown={handleMarkdownKeyDown}>
+                  <div className="lg-doc-md-editor-head">
+                    <div className="lg-doc-editor-meta">
+                      <span className="lg-doc-skill-badge">
+                        <Icon name="sparkles" size={11} />
+                        <span>{t.prdEditMarkdown}</span>
+                      </span>
+                      <div className="lg-doc-view-switch is-compact" role="tablist">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={markdownPreviewTab === 'write'}
+                          className={`lg-doc-view-tab ${markdownPreviewTab === 'write' ? 'active' : ''}`}
+                          onClick={() => setMarkdownPreviewTab('write')}
+                        >
+                          {t.prdWriteMarkdown}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={markdownPreviewTab === 'preview'}
+                          className={`lg-doc-view-tab ${markdownPreviewTab === 'preview' ? 'active' : ''}`}
+                          onClick={() => setMarkdownPreviewTab('preview')}
+                        >
+                          {t.prdPreviewMarkdown}
+                        </button>
+                      </div>
+                    </div>
+                    <span className="lg-doc-editor-hint">
+                      {isZh
+                        ? 'Cmd/Ctrl + Enter 保存 · Esc 取消'
+                        : 'Cmd/Ctrl + Enter to save · Esc to cancel'}
+                    </span>
+                  </div>
+
+                  {markdownStaleConflict && (
+                    <div
+                      className="lg-doc-stale-banner"
+                      role="alert"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 12px',
+                        marginBottom: 10,
+                        borderRadius: 8,
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        fontSize: 12
+                      }}
+                    >
+                      <span>
+                        {isZh
+                          ? '文档已重新生成或发生变更，当前草稿基于旧版本；请载入最新文档后再编辑，或点击保存以覆盖。'
+                          : 'The PRD changed in the background while you were editing. Reload the latest version or save to overwrite.'}
+                      </span>
+                      <button
+                        type="button"
+                        className="lg-doc-btn glass"
+                        onClick={handleReloadLatestMarkdown}
+                      >
+                        {isZh ? '载入最新文档' : 'Load Latest'}
+                      </button>
+                    </div>
+                  )}
+
+                  {markdownPreviewTab === 'write' ? (
+                    <textarea
+                      className="lg-doc-textarea lg-doc-md-textarea"
+                      placeholder={t.prdMarkdownPlaceholder}
+                      rows={24}
+                      value={markdownDraft}
+                      maxLength={100000}
+                      autoFocus
+                      readOnly={prdSaving}
+                      aria-busy={prdSaving || undefined}
+                      onChange={e => {
+                        if (!prdSaving) setMarkdownDraft(e.target.value);
+                      }}
+                    />
+                  ) : (
+                    <div className="lg-doc-md-preview-box">
+                      <SafeMarkdown
+                        text={markdownDraft}
+                        lang={lang}
+                        className="lg-doc-md"
+                      />
+                    </div>
+                  )}
+
+                  <div className="lg-doc-editor-actions">
+                    <span className="lg-doc-md-char-count">
+                      {markdownDraft.length.toLocaleString()} {isZh ? '字符' : 'chars'}
+                    </span>
+                    <span className="lg-doc-editor-spacer" />
+                    <button
+                      type="button"
+                      className="lg-doc-btn glass"
+                      disabled={prdSaving}
+                      onClick={handleCancelEditMarkdown}
+                    >
+                      {t.cancelBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="lg-doc-btn primary"
+                      disabled={prdSaving || !markdownDraft.trim()}
+                      onClick={() => void handleSaveMarkdownDoc()}
+                    >
+                      <Icon name="check" size={13} />
+                      <span>{prdSaving ? (isZh ? '保存中…' : 'Saving…') : t.saveBtn}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <article className="lg-doc-paper">
+                  {(skillBadgeLabel || generatedBy) && (
+                    <div className="lg-doc-paper-meta">
+                      {skillBadgeLabel && (
+                        <span className="lg-doc-skill-badge">
+                          <Icon name="sparkles" size={11} />
+                          <span>{skillBadgeLabel}</span>
+                        </span>
+                      )}
+                      {generatedBy && (
+                        <span className="lg-doc-model-pill" title={generatedBy}>
+                          {generatedBy}
+                        </span>
+                      )}
+                      <span className="lg-doc-paper-meta-spacer" />
+                      {rules.length > 0 && (
+                        <button
+                          type="button"
+                          className="lg-doc-meta-link"
+                          onClick={() => setViewMode('rules')}
+                        >
+                          {rulesCountText} →
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <SafeMarkdown
+                    text={activeMarkdown}
+                    lang={lang}
+                    className="lg-doc-md"
+                    headingIdPrefix="prd-doc-h2"
+                  />
+                </article>
+              )}
+            </div>
+          ) : (
           <div className="lg-doc-feed">
             {isFiltered && (
               <div className="lg-doc-filter-bar">
@@ -761,9 +1275,9 @@ export function PrdWorkspace({
                   <textarea
                     className="lg-doc-textarea"
                     placeholder={t.ruleDescPlaceholder}
-                    rows={4}
+                    rows={5}
                     value={ruleDraftDesc}
-                    maxLength={2000}
+                    maxLength={8000}
                     readOnly={prdSaving}
                     aria-busy={prdSaving || undefined}
                     onChange={e => {
@@ -909,9 +1423,9 @@ export function PrdWorkspace({
                           <textarea
                             className="lg-doc-textarea"
                             placeholder={t.ruleDescPlaceholder}
-                            rows={4}
+                            rows={5}
                             value={ruleDraftDesc}
-                            maxLength={2000}
+                            maxLength={8000}
                             readOnly={prdSaving}
                             aria-busy={prdSaving || undefined}
                             onChange={e => {
@@ -1003,7 +1517,9 @@ export function PrdWorkspace({
                             </div>
                           </div>
 
-                          <p className="lg-doc-rule-desc">{desc}</p>
+                          <div className="lg-doc-rule-desc-md">
+                            <SafeMarkdown text={desc} lang={lang} className="lg-doc-rule-md" />
+                          </div>
                         </>
                       )}
                     </article>
@@ -1012,6 +1528,7 @@ export function PrdWorkspace({
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
     </section>

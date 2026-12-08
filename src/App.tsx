@@ -6,6 +6,7 @@ import {
   isValidEmailAddress,
   PanoramaCardOffsets,
   PanoramaRequirement,
+  PanoramaViewport,
   PrdRule,
   ProjectDetail,
   ProjectSummary,
@@ -139,6 +140,34 @@ function arePanoramaOffsetsEqual(
   return true;
 }
 
+function arePanoramaViewportsEqual(
+  a?: PanoramaViewport | null,
+  b?: PanoramaViewport | null
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.x - b.x) < 0.01 &&
+    Math.abs(a.y - b.y) < 0.01 &&
+    Math.abs(a.scale - b.scale) < 0.0001
+  );
+}
+
+interface PanoramaLayoutQueueEntry {
+  projectId: string;
+  version: number;
+  inFlight: boolean;
+  pendingOffsets: PanoramaCardOffsets | undefined;
+  pendingViewport: PanoramaViewport | null | undefined;
+  hasLocalOffsets: boolean;
+  localOffsets: PanoramaCardOffsets;
+  hasLocalViewport: boolean;
+  localViewport: PanoramaViewport | null;
+  committedOffsets: PanoramaCardOffsets;
+  committedViewport: PanoramaViewport | null;
+  revision: number;
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(() => {
     const saved = localStorage.getItem('lingo_lang');
@@ -230,18 +259,9 @@ export function App() {
   const settingsPatchSeqRef = useRef(0);
   const activeSettingsPatchSeqRef = useRef(0);
   const projectMutationSeqRef = useRef<Map<string, number>>(new Map());
-  const panoramaLayoutQueueRef = useRef<
-    Map<
-      string,
-      {
-        inFlight: boolean;
-        pending: PanoramaCardOffsets | null;
-        committed: PanoramaCardOffsets;
-        revision: number;
-      }
-    >
-  >(new Map());
+  const panoramaLayoutQueueRef = useRef<Map<string, PanoramaLayoutQueueEntry>>(new Map());
   const panoramaLayoutAuthGenRef = useRef(0);
+  const panoramaFlushViewportRef = useRef<(() => void) | null>(null);
 
   // Change-password modal state
   const [currentPwdInput, setCurrentPwdInput] = useState('');
@@ -267,6 +287,7 @@ export function App() {
   // PRD inline editing (project-scoped so switching projects never saves drafts into the wrong project)
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [editingRuleProjectId, setEditingRuleProjectId] = useState<string | null>(null);
+  const [editingRuleLang, setEditingRuleLang] = useState<Lang>(lang);
   const [ruleDraftTitle, setRuleDraftTitle] = useState('');
   const [ruleDraftDesc, setRuleDraftDesc] = useState('');
   const [prdSaving, setPrdSaving] = useState(false);
@@ -386,12 +407,72 @@ export function App() {
     );
   };
 
+  const mergeLocalPanoramaLayout = (
+    next: ProjectDetail,
+    opts?: { preserveAcknowledgedLayout?: boolean }
+  ): ProjectDetail => {
+    const key = `${next.id}:v${next.currentVersion}`;
+    const entry = panoramaLayoutQueueRef.current.get(key);
+    if (!entry) return next;
+    const hasActiveLocal =
+      entry.inFlight ||
+      entry.pendingOffsets !== undefined ||
+      entry.pendingViewport !== undefined ||
+      entry.hasLocalOffsets ||
+      entry.hasLocalViewport;
+    if (hasActiveLocal) {
+      const preservedOffsets = entry.hasLocalOffsets
+        ? entry.localOffsets
+        : next.panorama.cardOffsets;
+      const preservedViewport = entry.hasLocalViewport
+        ? entry.localViewport
+        : next.panorama.viewport;
+      return {
+        ...next,
+        panorama: {
+          ...next.panorama,
+          ...(preservedOffsets !== undefined ? { cardOffsets: preservedOffsets } : {}),
+          ...(preservedViewport !== undefined ? { viewport: preservedViewport } : {})
+        }
+      };
+    }
+    // Non-panorama mutations (settings/pins/PRD/source-pull) may carry a pre-drag snapshot;
+    // preserve locally acknowledged layout revisions for the same project version.
+    if (opts?.preserveAcknowledgedLayout && entry.revision > 0) {
+      return {
+        ...next,
+        panorama: {
+          ...next.panorama,
+          cardOffsets: entry.committedOffsets,
+          viewport: entry.committedViewport
+        }
+      };
+    }
+    entry.committedOffsets = next.panorama.cardOffsets ? { ...next.panorama.cardOffsets } : {};
+    entry.committedViewport = next.panorama.viewport ?? null;
+    return next;
+  };
+
+  const applyProjectUpdate = (
+    next: ProjectDetail,
+    matchProjectId?: string,
+    opts?: { preserveAcknowledgedLayout?: boolean }
+  ) => {
+    if (matchProjectId) {
+      setActiveProject(prev =>
+        prev && prev.id === matchProjectId ? mergeLocalPanoramaLayout(next, opts) : prev
+      );
+    } else {
+      setActiveProject(mergeLocalPanoramaLayout(next, opts));
+    }
+  };
+
   const handleSourcePullProjectUpdated = (updatedProject: ProjectDetail) => {
     const targetId = updatedProject.id;
     const seq = ++settingsPatchSeqRef.current;
     projectMutationSeqRef.current.set(targetId, seq);
     if (activeProjectIdRef.current === targetId) {
-      setActiveProject(prev => (prev && prev.id === targetId ? updatedProject : prev));
+      applyProjectUpdate(updatedProject, targetId, { preserveAcknowledgedLayout: true });
     }
     syncProjectSummaryInList(updatedProject);
   };
@@ -763,7 +844,7 @@ export function App() {
           if (list.projects.length > 0) {
             const detail = await api.getProject(list.projects[0].id);
             if (authReqSeqRef.current !== seq) return;
-            setActiveProject(detail.project);
+            applyProjectUpdate(detail.project);
             resetLiveRoute(detail.project.entryFile);
           }
         }
@@ -961,6 +1042,30 @@ export function App() {
     prevShowSourcePullModalRef.current = showSourcePullModal;
   }, [showSourcePullModal]);
 
+  // Single pagehide flush owner: drain any debounced PanoramaGraph viewport first, then flush pending layout via keepalive
+  useEffect(() => {
+    const onPageHide = () => {
+      panoramaFlushViewportRef.current?.();
+      for (const entry of panoramaLayoutQueueRef.current.values()) {
+        if (entry.pendingOffsets === undefined && entry.pendingViewport === undefined) continue;
+        // Include latest local snapshot of any changed fields so a single keepalive PATCH carries the newest state
+        const snapOffsets = entry.pendingOffsets ?? (entry.hasLocalOffsets ? entry.localOffsets : undefined);
+        const snapViewport = entry.pendingViewport ?? (entry.hasLocalViewport ? entry.localViewport : undefined);
+        entry.pendingOffsets = undefined;
+        entry.pendingViewport = undefined;
+        api
+          .updatePanoramaLayout(entry.projectId, {
+            ...(snapOffsets !== undefined ? { cardOffsets: snapOffsets } : {}),
+            ...(snapViewport !== undefined ? { viewport: snapViewport } : {}),
+            version: entry.version
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, []);
+
   // Listen to postMessage from embedded live prototype iframe (strictly source & origin checked)
   useEffect(() => {
     const onMessage = async (ev: MessageEvent) => {
@@ -993,7 +1098,7 @@ export function App() {
         invalidateTreeCache(targetProjectId);
         const refreshed = await api.getProject(targetProjectId);
         if (activeProjectIdRef.current !== targetProjectId) return;
-        setActiveProject(refreshed.project);
+        applyProjectUpdate(refreshed.project, targetProjectId, { preserveAcknowledgedLayout: true });
         showToast(lang === 'zh' ? '批注已落点保存' : 'Review pin saved');
       } else if (ev.data.type === 'LINGO_PAGE_LOADED' && typeof ev.data.pagePath === 'string') {
         // Update visible page & SPA route metadata without modifying iframe src (prevents double reload!)
@@ -1119,25 +1224,22 @@ export function App() {
                   if (!prev || prev.id !== currentId) return prev;
                   const nextKey = `${detail.project.id}:v${detail.project.currentVersion}`;
                   const queueEntry = panoramaLayoutQueueRef.current.get(nextKey);
-                  const preserveLocalOffsets =
+                  const bumpedDuringPoll =
                     prev.currentVersion === detail.project.currentVersion &&
                     queueEntry &&
-                    (queueEntry.inFlight ||
-                      queueEntry.pending !== null ||
-                      (pollKey === nextKey && queueEntry.revision > pollRevBefore));
-                  if (preserveLocalOffsets) {
+                    pollKey === nextKey &&
+                    queueEntry.revision > pollRevBefore;
+                  if (bumpedDuringPoll) {
                     return {
                       ...detail.project,
                       panorama: {
                         ...detail.project.panorama,
-                        cardOffsets: prev.panorama.cardOffsets
+                        cardOffsets: prev.panorama.cardOffsets,
+                        viewport: prev.panorama.viewport
                       }
                     };
                   }
-                  if (queueEntry && !queueEntry.inFlight && queueEntry.pending === null) {
-                    queueEntry.committed = detail.project.panorama.cardOffsets || {};
-                  }
-                  return detail.project;
+                  return mergeLocalPanoramaLayout(detail.project);
                 });
               }
             }
@@ -1257,7 +1359,7 @@ export function App() {
       if (switchSeqRef.current !== reqSeq) return;
       const guideNavUnchanged = guideNavSeqRef.current === navSeq;
       iframeConfirmedRouteRef.current = null;
-      setActiveProject(detail.project);
+      applyProjectUpdate(detail.project);
       if (!options?.targetPagePath || !guideNavUnchanged) {
         resetLiveRoute(detail.project.entryFile);
       }
@@ -1291,11 +1393,11 @@ export function App() {
       setQuota(list.quota);
       unreadTotalRef.current = list.projects.reduce((s, p) => s + (p.unreadPins || 0), 0);
       if (selectedProject) {
-        setActiveProject(selectedProject);
+        applyProjectUpdate(selectedProject);
         setShowNewDeployDropzone(false);
       } else if (list.projects.length > 0 && !activeProject) {
         const first = await api.getProject(list.projects[0].id);
-        setActiveProject(first.project);
+        applyProjectUpdate(first.project);
         resetLiveRoute(first.project.entryFile);
       }
     } catch {
@@ -1325,7 +1427,7 @@ export function App() {
 
     if (claimedProject) {
       if (mcpGuideOpenRef.current) closeMcpGuide();
-      setActiveProject(claimedProject);
+      applyProjectUpdate(claimedProject);
       resetLiveRoute(claimedProject.entryFile);
       setSelectedRequirementId(null);
       setFocusRequest(null);
@@ -1356,7 +1458,7 @@ export function App() {
       } else if (res.project) {
         if (mcpGuideOpenRef.current) closeMcpGuide();
         invalidateTreeCache(res.project.id);
-        setActiveProject(res.project);
+        applyProjectUpdate(res.project);
         resetLiveRoute(res.project.entryFile);
         setSelectedRequirementId(null);
         setFocusRequest(null);
@@ -1391,7 +1493,7 @@ export function App() {
       } else if (res.project) {
         if (mcpGuideOpenRef.current) closeMcpGuide();
         invalidateTreeCache(res.project.id);
-        setActiveProject(res.project);
+        applyProjectUpdate(res.project);
         resetLiveRoute(res.project.entryFile);
         setSelectedRequirementId(null);
         setFocusRequest(null);
@@ -1618,7 +1720,7 @@ export function App() {
         setQuota(list.quota);
         if (list.projects[0]) {
           const next = await api.getProject(list.projects[0].id);
-          setActiveProject(next.project);
+          applyProjectUpdate(next.project);
           resetLiveRoute(next.project.entryFile);
         }
         showToast(lang === 'zh' ? '项目已删除' : 'Project deleted');
@@ -1637,7 +1739,7 @@ export function App() {
         const targetProjectId = project.id;
         const res = await api.regeneratePrd(targetProjectId);
         if (activeProjectRef.current?.id === targetProjectId) {
-          setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+          applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
         }
         setConfirmDialog(null);
         showToast(lang === 'zh' ? '已重新提炼最新 PRD' : 'PRD regenerated');
@@ -1647,7 +1749,7 @@ export function App() {
         const res = await api.rollbackProject(targetProjectId, version);
         invalidateTreeCache(targetProjectId);
         if (activeProjectRef.current?.id === targetProjectId) {
-          setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+          applyProjectUpdate(res.project, targetProjectId);
           resetLiveRoute(res.project.entryFile);
           setSelectedRequirementId(null);
           setFocusRequest(null);
@@ -1662,27 +1764,55 @@ export function App() {
     }
   }
 
-  async function handleSavePanoramaLayout(nextOffsets: PanoramaCardOffsets) {
+  async function enqueuePanoramaLayoutPatch(
+    patch: { cardOffsets?: PanoramaCardOffsets; viewport?: PanoramaViewport | null },
+    explicitProjectId?: string,
+    explicitVersion?: number
+  ) {
     const current = activeProjectRef.current;
-    if (!current) return;
-    const targetProjectId = current.id;
-    const targetVersion = current.currentVersion;
+    const targetProjectId = explicitProjectId || current?.id;
+    const targetVersion =
+      explicitVersion !== undefined ? explicitVersion : current?.currentVersion;
+    if (!targetProjectId || targetVersion === undefined) return;
+
     const seqKey = `${targetProjectId}:v${targetVersion}`;
     const authGen = panoramaLayoutAuthGenRef.current;
 
     let entry = panoramaLayoutQueueRef.current.get(seqKey);
     if (!entry) {
+      const sameCurrent =
+        current && current.id === targetProjectId && current.currentVersion === targetVersion;
+      const baseOffsets =
+        sameCurrent && current.panorama.cardOffsets ? { ...current.panorama.cardOffsets } : {};
+      const baseViewport = sameCurrent ? current.panorama.viewport ?? null : null;
       entry = {
+        projectId: targetProjectId,
+        version: targetVersion,
         inFlight: false,
-        pending: null,
-        committed: current.panorama.cardOffsets ? { ...current.panorama.cardOffsets } : {},
+        pendingOffsets: undefined,
+        pendingViewport: undefined,
+        hasLocalOffsets: false,
+        localOffsets: baseOffsets,
+        hasLocalViewport: false,
+        localViewport: baseViewport,
+        committedOffsets: baseOffsets,
+        committedViewport: baseViewport,
         revision: 0
       };
       panoramaLayoutQueueRef.current.set(seqKey, entry);
     }
 
     entry.revision += 1;
-    entry.pending = nextOffsets;
+    if (patch.cardOffsets !== undefined) {
+      entry.pendingOffsets = patch.cardOffsets;
+      entry.hasLocalOffsets = true;
+      entry.localOffsets = patch.cardOffsets;
+    }
+    if (patch.viewport !== undefined) {
+      entry.pendingViewport = patch.viewport;
+      entry.hasLocalViewport = true;
+      entry.localViewport = patch.viewport;
+    }
 
     setActiveProject(prev =>
       prev && prev.id === targetProjectId && prev.currentVersion === targetVersion
@@ -1690,7 +1820,8 @@ export function App() {
             ...prev,
             panorama: {
               ...prev.panorama,
-              cardOffsets: nextOffsets
+              ...(patch.cardOffsets !== undefined ? { cardOffsets: patch.cardOffsets } : {}),
+              ...(patch.viewport !== undefined ? { viewport: patch.viewport } : {})
             }
           }
         : prev
@@ -1700,59 +1831,139 @@ export function App() {
     entry.inFlight = true;
 
     try {
-      while (entry.pending !== null) {
-        const snapshot = entry.pending;
-        entry.pending = null;
+      while (entry.pendingOffsets !== undefined || entry.pendingViewport !== undefined) {
+        const snapOffsets = entry.pendingOffsets;
+        const snapViewport = entry.pendingViewport;
+        entry.pendingOffsets = undefined;
+        entry.pendingViewport = undefined;
         try {
-          const res = await api.updatePanoramaLayout(targetProjectId, snapshot, targetVersion);
+          const res = await api.updatePanoramaLayout(targetProjectId, {
+            ...(snapOffsets !== undefined ? { cardOffsets: snapOffsets } : {}),
+            ...(snapViewport !== undefined ? { viewport: snapViewport } : {}),
+            version: targetVersion
+          });
           if (panoramaLayoutAuthGenRef.current !== authGen) return;
-          const canonical = res.cardOffsets || {};
-          entry.committed = canonical;
-          if (entry.pending !== null) continue;
+          if (res.cardOffsets !== undefined) {
+            entry.committedOffsets = res.cardOffsets || {};
+          }
+          if (res.viewport !== undefined) {
+            entry.committedViewport = res.viewport ?? null;
+          } else if (snapViewport !== undefined) {
+            entry.committedViewport = snapViewport;
+          }
+          if (entry.pendingOffsets !== undefined || entry.pendingViewport !== undefined) {
+            continue;
+          }
+          entry.hasLocalOffsets = false;
+          entry.hasLocalViewport = false;
+          entry.localOffsets = entry.committedOffsets;
+          entry.localViewport = entry.committedViewport;
+
           const latest = activeProjectRef.current;
           if (!latest || latest.id !== targetProjectId || latest.currentVersion !== targetVersion) {
             continue;
           }
+          const canonicalOffsets = entry.committedOffsets;
+          const canonicalViewport = entry.committedViewport;
           setActiveProject(prev => {
             if (!prev || prev.id !== targetProjectId || prev.currentVersion !== targetVersion) {
               return prev;
             }
-            if (arePanoramaOffsetsEqual(prev.panorama.cardOffsets, canonical)) {
+            const offsetsMatch =
+              snapOffsets === undefined ||
+              arePanoramaOffsetsEqual(prev.panorama.cardOffsets, canonicalOffsets);
+            const viewportMatch =
+              snapViewport === undefined ||
+              arePanoramaViewportsEqual(prev.panorama.viewport, canonicalViewport);
+            if (offsetsMatch && viewportMatch) {
               return prev;
             }
             return {
               ...prev,
               panorama: {
                 ...prev.panorama,
-                cardOffsets: canonical
+                ...(snapOffsets !== undefined ? { cardOffsets: canonicalOffsets } : {}),
+                ...(snapViewport !== undefined ? { viewport: canonicalViewport } : {})
               }
             };
           });
         } catch {
           if (panoramaLayoutAuthGenRef.current !== authGen) return;
-          if (entry.pending !== null) continue;
-          const rollbackOffsets = { ...entry.committed };
-          const latest = activeProjectRef.current;
-          if (latest && latest.id === targetProjectId && latest.currentVersion === targetVersion) {
-            setActiveProject(prev => {
-              if (!prev || prev.id !== targetProjectId || prev.currentVersion !== targetVersion) {
-                return prev;
-              }
-              return {
-                ...prev,
-                panorama: {
-                  ...prev.panorama,
-                  cardOffsets: rollbackOffsets
+          const rollbackOffsetsNeeded =
+            snapOffsets !== undefined && entry.pendingOffsets === undefined;
+          const rollbackViewportNeeded =
+            snapViewport !== undefined && entry.pendingViewport === undefined;
+
+          if (rollbackOffsetsNeeded) {
+            entry.hasLocalOffsets = false;
+            entry.localOffsets = entry.committedOffsets;
+          }
+          if (rollbackViewportNeeded) {
+            entry.hasLocalViewport = false;
+            entry.localViewport = entry.committedViewport;
+          }
+
+          if (rollbackOffsetsNeeded || rollbackViewportNeeded) {
+            const rollbackOffsets = { ...entry.committedOffsets };
+            const rollbackViewport = entry.committedViewport;
+            const latest = activeProjectRef.current;
+            if (
+              latest &&
+              latest.id === targetProjectId &&
+              latest.currentVersion === targetVersion
+            ) {
+              setActiveProject(prev => {
+                if (
+                  !prev ||
+                  prev.id !== targetProjectId ||
+                  prev.currentVersion !== targetVersion
+                ) {
+                  return prev;
                 }
-              };
-            });
-            showToast(t.flowLayoutSaveFailed);
+                return {
+                  ...prev,
+                  panorama: {
+                    ...prev.panorama,
+                    ...(rollbackOffsetsNeeded ? { cardOffsets: rollbackOffsets } : {}),
+                    ...(rollbackViewportNeeded ? { viewport: rollbackViewport } : {})
+                  }
+                };
+              });
+              showToast(t.flowLayoutSaveFailed);
+            }
+          }
+          if (entry.pendingOffsets !== undefined || entry.pendingViewport !== undefined) {
+            continue;
           }
         }
       }
     } finally {
       entry.inFlight = false;
     }
+  }
+
+  async function handleSavePanoramaLayout(
+    nextOffsets: PanoramaCardOffsets,
+    explicitProjectId?: string,
+    explicitVersion?: number
+  ) {
+    return enqueuePanoramaLayoutPatch(
+      { cardOffsets: nextOffsets },
+      explicitProjectId,
+      explicitVersion
+    );
+  }
+
+  async function handleSavePanoramaViewport(
+    nextViewport: PanoramaViewport | null,
+    explicitProjectId?: string,
+    explicitVersion?: number
+  ) {
+    return enqueuePanoramaLayoutPatch(
+      { viewport: nextViewport },
+      explicitProjectId,
+      explicitVersion
+    );
   }
 
   async function handlePatchSettings(patch: Parameters<typeof api.updateSettings>[1]) {
@@ -1770,7 +1981,7 @@ export function App() {
         syncProjectSummaryInList(res.project);
       }
       if (activeProjectIdRef.current === targetProjectId && seq === settingsPatchSeqRef.current) {
-        setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+        applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
     } catch (err: any) {
       showToast(err?.message || 'Update failed');
@@ -1819,7 +2030,7 @@ export function App() {
         syncProjectSummaryInList(res.project);
       }
       if (activeProjectIdRef.current === targetProjectId && seq === settingsPatchSeqRef.current) {
-        setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+        applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
       setShowSettingsModal(false);
       showToast(t.settingsSaved);
@@ -1874,18 +2085,31 @@ export function App() {
 
   function exportPrdMarkdown() {
     if (!activeProject) return;
-    const lines = [
-      `# ${activeProject.name} — PRD (v${activeProject.prd.basedOnVersion})`,
-      '',
-      `> Share URL: ${activeProject.shareUrl}`,
-      ''
-    ];
-    for (const r of activeProject.prd.rules) {
-      lines.push(`## ${r.code}. ${lang === 'zh' ? r.titleZh : r.titleEn} (${r.sourcePage})`);
-      lines.push(lang === 'zh' ? r.descZh : r.descEn);
-      lines.push('');
+    const fullMarkdown = (
+      lang === 'zh'
+        ? activeProject.prd.markdownZh || activeProject.prd.markdownEn
+        : activeProject.prd.markdownEn || activeProject.prd.markdownZh
+    )?.trim();
+
+    let content: string;
+    if (fullMarkdown) {
+      content = fullMarkdown;
+    } else {
+      const lines = [
+        `# ${activeProject.name} — PRD (v${activeProject.prd.basedOnVersion})`,
+        '',
+        `> Share URL: ${activeProject.shareUrl}`,
+        ''
+      ];
+      for (const r of activeProject.prd.rules) {
+        lines.push(`## ${r.code}. ${lang === 'zh' ? r.titleZh : r.titleEn} (${r.sourcePage})`);
+        lines.push(lang === 'zh' ? r.descZh : r.descEn);
+        lines.push('');
+      }
+      content = lines.join('\n');
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -2030,6 +2254,7 @@ export function App() {
     if (!activeProject) return;
     setEditingRuleId(rule.id);
     setEditingRuleProjectId(activeProject.id);
+    setEditingRuleLang(lang);
     setRuleDraftTitle(lang === 'zh' ? rule.titleZh : rule.titleEn);
     setRuleDraftDesc(lang === 'zh' ? rule.descZh : rule.descEn);
   }
@@ -2038,6 +2263,7 @@ export function App() {
     if (!activeProject) return;
     setEditingRuleId('__new__');
     setEditingRuleProjectId(activeProject.id);
+    setEditingRuleLang(lang);
     setRuleDraftTitle('');
     setRuleDraftDesc('');
   }
@@ -2057,9 +2283,37 @@ export function App() {
     try {
       const res = await api.updatePrd(targetProjectId, nextRules, activeProject.prd.title);
       if (activeProjectRef.current?.id === targetProjectId) {
-        setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+        applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
       showToast(successToast);
+      return true;
+    } catch (err: any) {
+      showToast(err?.message || 'PRD update failed');
+      return false;
+    } finally {
+      prdSavingRef.current = false;
+      setPrdSaving(false);
+    }
+  }
+
+  async function persistPrdMarkdown(markdown: string, targetLang: Lang): Promise<boolean> {
+    if (!activeProject || prdSavingRef.current) return false;
+    const targetProjectId = activeProject.id;
+    prdSavingRef.current = true;
+    setPrdSaving(true);
+    try {
+      const extra =
+        targetLang === 'zh' ? { markdownZh: markdown } : { markdownEn: markdown };
+      const res = await api.updatePrd(
+        targetProjectId,
+        undefined,
+        undefined,
+        extra
+      );
+      if (activeProjectRef.current?.id === targetProjectId) {
+        applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
+      }
+      showToast(t.prdMarkdownSaved);
       return true;
     } catch (err: any) {
       showToast(err?.message || 'PRD update failed');
@@ -2081,7 +2335,7 @@ export function App() {
       showToast(lang === 'zh' ? '请填写标题或描述' : 'Please fill in a title or description');
       return;
     }
-    const isZh = lang === 'zh';
+    const isZh = editingRuleLang === 'zh';
     let nextRules: PrdRule[];
     if (editingRuleId === '__new__') {
       nextRules = [
@@ -2125,7 +2379,7 @@ export function App() {
       const res = await api.updatePinStatus(targetProjectId, pinId, status);
       invalidateTreeCache(targetProjectId);
       if (activeProjectRef.current?.id === targetProjectId) {
-        setActiveProject(prev => (prev && prev.id === targetProjectId ? res.project : prev));
+        applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
       showToast(t.pinStatusUpdated);
     } catch (err: any) {
@@ -3272,6 +3526,7 @@ export function App() {
               <div className="lg-pano-board">
                 <PanoramaGraph
                   projectKey={`${activeProject.id}:v${activeProject.currentVersion}`}
+                  layoutKey={`${activeProject.id}:v${activeProject.currentVersion}`}
                   nodes={activeProject.panorama.nodes}
                   edges={activeProject.panorama.edges}
                   entryFile={activeProject.entryFile}
@@ -3281,7 +3536,27 @@ export function App() {
                   selectedRequirementId={selectedRequirementId}
                   focusRequest={focusRequest}
                   initialCardOffsets={activeProject.panorama.cardOffsets}
-                  onSaveCardOffsets={handleSavePanoramaLayout}
+                  initialViewport={activeProject.panorama.viewport}
+                  onConsumeFocusRequest={seq =>
+                    setFocusRequest(prev => (prev && prev.seq === seq ? null : prev))
+                  }
+                  registerFlushViewport={fn => {
+                    panoramaFlushViewportRef.current = fn;
+                  }}
+                  onSaveCardOffsets={offsets =>
+                    void handleSavePanoramaLayout(
+                      offsets,
+                      activeProject.id,
+                      activeProject.currentVersion
+                    )
+                  }
+                  onSaveViewport={viewport =>
+                    void handleSavePanoramaViewport(
+                      viewport,
+                      activeProject.id,
+                      activeProject.currentVersion
+                    )
+                  }
                   onSelectRequirement={reqId => {
                     setSelectedRequirementId(reqId);
                     if (reqId === null) setFocusRequest(null);
@@ -3486,6 +3761,11 @@ export function App() {
             projectName={activeProject.name}
             basedOnVersion={activeProject.prd.basedOnVersion}
             rules={activeProject.prd.rules}
+            markdownZh={activeProject.prd.markdownZh}
+            markdownEn={activeProject.prd.markdownEn}
+            skillName={activeProject.prd.skillName}
+            skillVersion={activeProject.prd.skillVersion}
+            generatedBy={activeProject.prd.generatedBy}
             pageOptions={pageOptions}
             lang={lang}
             editingRuleId={editingRuleProjectId === activeProject.id ? editingRuleId : null}
@@ -3502,6 +3782,7 @@ export function App() {
             onStartAddRule={startAddRule}
             onCancelEdit={cancelRuleEdit}
             onSaveRuleEdit={saveRuleEdit}
+            onSaveMarkdown={persistPrdMarkdown}
             onRequestDeleteRule={ruleId => {
               closePopovers();
               setConfirmDialog({ kind: 'delete-rule', ruleId });

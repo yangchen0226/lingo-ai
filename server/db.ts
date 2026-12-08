@@ -135,6 +135,13 @@ const SCHEMA_STATEMENTS = [
     rules_json TEXT NOT NULL,
     updated_at BIGINT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS project_wiki_pages (
+    project_id VARCHAR(36) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    version_num INTEGER NOT NULL, slug VARCHAR(160) NOT NULL, kind VARCHAR(24) NOT NULL,
+    title VARCHAR(240) NOT NULL, summary TEXT NOT NULL, content_md TEXT NOT NULL,
+    links_json TEXT NOT NULL DEFAULT '[]', source_refs_json TEXT NOT NULL DEFAULT '[]', updated_at BIGINT NOT NULL,
+    PRIMARY KEY(project_id,version_num,slug))`,
+  `CREATE INDEX IF NOT EXISTS idx_project_wiki_kind ON project_wiki_pages(project_id,version_num,kind)`,
   `CREATE TABLE IF NOT EXISTS visit_logs (
     id VARCHAR(36) PRIMARY KEY,
     project_id VARCHAR(36) NOT NULL,
@@ -276,7 +283,7 @@ const COLUMN_MIGRATIONS: Array<{ table: string; column: string; sqlType: string 
     project_versions: ['archive_sha256 TEXT','is_purged BOOLEAN NOT NULL DEFAULT FALSE','scan_status TEXT','scan_detail TEXT','size_bytes BIGINT'],
     review_pins: ['author_ip_masked TEXT',"moderation_status TEXT DEFAULT 'visible'",'is_hidden BOOLEAN NOT NULL DEFAULT FALSE','deleted_at BIGINT','risk_score INTEGER DEFAULT 0','author_user_id TEXT'],
     visit_logs: ['visited_at BIGINT','referer_domain TEXT','is_bot BOOLEAN NOT NULL DEFAULT FALSE','ip_masked TEXT'],
-    prd_documents: ['prompt_version TEXT','token_cost BIGINT','generated_by TEXT']
+    prd_documents: ['prompt_version TEXT','token_cost BIGINT','generated_by TEXT','markdown_zh TEXT','markdown_en TEXT','skill_name TEXT','skill_version TEXT']
   }).flatMap(([table, fields]) => fields.map(field => {
     const [column, ...type] = field.split(' ');
     return { table, column, sqlType: type.join(' ') };

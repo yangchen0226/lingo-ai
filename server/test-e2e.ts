@@ -391,8 +391,26 @@ async function contextAndQuotaTests(baseUrl:string, projectId:string, cookie:str
       assert.strictEqual(reply.answer,'答案'); assert.strictEqual(reply.thinking,'判定核对'); assert.deepStrictEqual(reply.findings,[]);
     }
     assert.deepStrictEqual(captured[1].map((message:any) => message.role),['system','user','assistant','user']);
-    assert.ok(captured[0].at(-1).content.includes('额度'.repeat(1800)));
+    assert.ok(captured[0][0].content.includes('Wiki index'));
+    assert.ok(!JSON.stringify(captured[0]).includes('额度'.repeat(100)));
     assert.ok(!await db.get("SELECT id FROM ai_usage_logs WHERE project_id=? AND error_code='TOKEN_QUOTA'",[projectId]));
+    const {generateFullPrd}=await import('./aiService');
+    const {ensurePanorama}=await import('./requirements');
+    global.fetch=async (_url,options)=>{
+      const payload=JSON.parse(String(options?.body));
+      assert.ok(payload.max_tokens>=6144 && payload.max_tokens<=16384);
+      assert.equal(payload.response_format,undefined);
+      assert.match(payload.messages[0].content,/Given/);
+      assert.match(payload.messages[1].content,/付款样例/);
+      return Response.json({usage:{prompt_tokens:410,completion_tokens:90},choices:[{finish_reason:'stop',message:{content:'# 工程规格\n\n## 字段校验 | Field validation\n\n来源 focus.html：选择付款选项。\n\n<!-- en -->\n\nSelect the payment option.\n\n## 验收 | Acceptance\n\nGiven 付款数据 When 打开页面 Then 显示付款样例。\n\n<!-- en -->\n\nGiven data, when opening the view, then a payment row is visible.'}}]});
+    };
+    const full=await generateFullPrd('测试原型',params.domDigest,[],{storageDir:dir,panorama:ensurePanorama({},'focus.html')});
+    assert.strictEqual(full.tokenCost,500);
+    assert.strictEqual(full.rules[0].titleEn,'Field validation');
+    assert.strictEqual(full.rules[0].sourcePage,'focus.html');
+    assert.match(full.markdownEn,/Select the payment option/);
+    assert.doesNotMatch(full.markdownZh,/<!-- en -->|Select the payment option/);
+    assert.match(full.markdownZh,/## 验收/);
   } finally { global.fetch = originalFetch; CONFIG.LLM_API_KEY = oldKey; fs.writeFileSync(fixture,originalHtml); }
 }
 
@@ -594,6 +612,22 @@ async function runE2E() {
     assert.strictEqual(project.currentVersion, 1);
     assert.ok(project.panorama.nodes.length >= 3);
     assert.ok(project.prd.rules.length >= 3);
+    assert.strictEqual(project.prd.skillName,'prd-writer');
+    assert.strictEqual(project.prd.skillVersion,'1.0.0');
+    assert.match(project.prd.markdownZh,/## .*页面规格/);
+    assert.match(project.prd.markdownZh,/Given.*When.*Then/);
+    const skill=(await import('./prdSkill')).loadPrdSkill();
+    assert.match(skill.instructions,/权限矩阵/); assert.match(skill.template,/P0/);
+    const wikiResponse=await fetch(`${baseUrl}/api/projects/${project.id}/wiki`,{headers:{Cookie:sessionCookie}});
+    const wiki=await wikiResponse.json() as any;
+    assert.strictEqual(wikiResponse.status,200);
+    assert.deepStrictEqual(new Set(wiki.pages.map((page:any)=>page.kind)),new Set(['index','requirement','page','prd','pins']));
+    const {readSourceSnippet,searchWiki}=await import('./wikiEngine');
+    const wikiDb=await getDb();
+    assert.ok((await searchWiki(wikiDb,project.id,1,'页面规格','prd')).length);
+    const sourceDir=(await wikiDb.get('SELECT storage_dir FROM project_versions WHERE project_id=? AND version_num=1',[project.id]))!.storage_dir;
+    assert.throws(()=>readSourceSnippet(sourceDir,'../index.html'));
+    assert.ok(readSourceSnippet(sourceDir,project.entryFile,{startLine:1,endLine:2}).startsWith('1:'));
 
     const projectListRes = await fetch(`${baseUrl}/api/projects`, { headers: { Cookie: sessionCookie } });
     assert.strictEqual(projectListRes.status, 200);
@@ -1222,12 +1256,19 @@ async function runE2E() {
     const prdPatchRes = await fetch(`${baseUrl}/api/projects/${project2.id}/prd`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
-      body: JSON.stringify({ rules: editedRules })
+      body: JSON.stringify({ rules: editedRules, markdownZh:'# 手动编辑\n\n## 验收\n\n保留手工文档' })
     });
     assert.strictEqual(prdPatchRes.status, 200);
     const patchedProject = ((await prdPatchRes.json()) as any).project;
     assert.strictEqual(patchedProject.prd.rules[0].titleZh, '手动微调后的视图规范');
     assert.strictEqual(patchedProject.prd.rules[0].manual, true);
+    assert.match(patchedProject.prd.markdownZh,/保留手工文档/);
+    const manualWiki=await fetch(`${baseUrl}/api/projects/${project2.id}/wiki?slug=prd/markdown-rule-01`,{headers:{Cookie:sessionCookie}});
+    assert.strictEqual(manualWiki.status,200);
+    assert.match(((await manualWiki.json()) as any).contentMd,/保留手工文档/);
+    const regenerated=await fetch(`${baseUrl}/api/projects/${project2.id}/prd/regenerate`,{method:'POST',headers:{Cookie:sessionCookie}});
+    assert.strictEqual(regenerated.status,200);
+    assert.ok(((await regenerated.json()) as any).project.prd.rules.some((rule:any)=>rule.id==='rule-manual-extra' && rule.manual));
     assert.ok(patchedProject.prd.rules.some((r: any) => r.id === 'rule-manual-extra'));
 
     const badPrdRes = await fetch(`${baseUrl}/api/projects/${project2.id}/prd`, {
@@ -1667,7 +1708,7 @@ async function runE2E() {
     const noKey = await probeModel({baseUrl: 'https://192.0.2.1/v1', apiKey: '****'});
     assert.strictEqual(noKey.status, 200);
     assert.deepStrictEqual(((await noKey.json()) as any).data, {
-      model: 'gpt-4o-mini', baseUrl: 'https://192.0.2.1/v1', ok: false, status: 0, latencyMs: 0,
+      model: 'deepseek-v4.1-flash', baseUrl: 'https://192.0.2.1/v1', ok: false, status: 0, latencyMs: 0,
       error: '未配置模型 API Key，请先填写或保存密钥后再测试'
     });
     const probeKey = 'e2e-connection-test-secret';
@@ -1701,7 +1742,7 @@ async function runE2E() {
       assert.strictEqual(envelope.data.preview.length, 80);
       assert.ok(!JSON.stringify(envelope).includes(probeKey));
       assert.deepStrictEqual(upstreamRequests, [{method: 'POST', path: '/v1/chat/completions', authorization: `Bearer ${probeKey}`,
-        body: {model: 'qwen2.5:7b', max_tokens: 8, temperature: 0, messages: [{role: 'user', content: 'Reply OK'}]}}]);
+        body: {model: 'qwen2.5:7b', max_tokens: 32, temperature: 0, messages: [{role: 'user', content: 'Reply OK'}]}}]);
       const logs = await fetch(`${baseUrl}/api/admin/v1/audit?action=ai%3Atest_connection`, {headers: adminHeaders()});
       assert.strictEqual(logs.status, 200);
       const auditEntry = ((await logs.json()) as any).data.items.find((entry: any) => entry.requestId === envelope.request_id);
@@ -2212,6 +2253,7 @@ async function runE2E() {
 
     const mockCalls:{model:string;authorization?:string;max_tokens:number;temperature:number}[] = [];
     const streamCalls:string[] = [];
+    const wikiRequests:any[]=[];
     const modelSockets = new Set<http.IncomingMessage['socket']>();
     let scenario = '', upstreamClosed = () => {};
     const answer = '备选服务已根据当前页面回答问题。';
@@ -2220,6 +2262,21 @@ async function runE2E() {
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       if (payload.stream) {
+        if (scenario==='wiki-tools' || scenario==='wiki-router') {
+          wikiRequests.push(payload);
+          if (scenario==='wiki-router' && payload.tools) {res.writeHead(422);return res.end();}
+          const previous=payload.messages.filter((message:any)=>message.role==='tool').length;
+          res.writeHead(200,{'Content-Type':'text/event-stream'});
+          const emit=(delta:any)=>res.write(`data: ${JSON.stringify({choices:[{delta}]})}\n\n`);
+          if (scenario==='wiki-tools' && previous<2) {
+            const name=previous ? 'wiki_read_page' : 'wiki_search';
+            const args=previous ? '{"slug":"page/index.html"}' : '{"query":"index.html"}';
+            emit({reasoning_content:`查证${previous}`});
+            emit({tool_calls:[{index:0,id:`call-${previous}`,function:{name,arguments:args.slice(0,5)}}]});
+            emit({tool_calls:[{index:0,function:{arguments:args.slice(5)}}]});
+          } else emit({content:'已核对 Wiki 证据。'});
+          return res.end('data: [DONE]\n\n');
+        }
         streamCalls.push(payload.model);
         modelSockets.add(req.socket);
         assert.strictEqual(req.headers.accept,'text/event-stream');
@@ -2342,7 +2399,7 @@ async function runE2E() {
         assert.strictEqual(streamed.headers.get('content-encoding'),null);
         assert.strictEqual(streamed.headers.get('x-accel-buffering'),'no');
         const frames = parseTestSse(await streamed.text());
-        assert.deepStrictEqual(frames.map(frame=>frame.event),['meta','thinking','thinking','delta','delta','done']);
+        assert.deepStrictEqual(frames.map(frame=>frame.event),['step','meta','thinking','thinking','delta','delta','done']);
         assert.strictEqual(frames.filter(frame=>frame.event==='thinking').map(frame=>frame.data.text).join(''),'显式标签');
         assert.strictEqual(frames.at(-1)!.data.answer,frames.filter(frame=>frame.event==='delta').map(frame=>frame.data.text).join(''));
         assert.strictEqual(frames.at(-1)!.data.answer,'中文答案');
@@ -2351,7 +2408,7 @@ async function runE2E() {
         assert.match(reviewed.headers.get('content-type')!,/^text\/event-stream/);
         const reviewFrames = parseTestSse(await reviewed.text());
         assert.deepStrictEqual(reviewFrames.map(frame=>frame.event),frames.map(frame=>frame.event));
-        assert.strictEqual(reviewFrames[0].data.model,primary.modelId);
+        assert.strictEqual(reviewFrames.find(frame=>frame.event==='meta')!.data.model,primary.modelId);
         assert.strictEqual(reviewFrames.at(-1)!.data.answer,'中文答案');
         assert.strictEqual(modelSockets.size,1,'Consecutive streams should reuse the upstream socket');
         const invalidReview = await reviewStream(123);
@@ -2368,7 +2425,7 @@ async function runE2E() {
         scenario = 'timeout'; streamCalls.length = 0;
         const failover = parseTestSse(await (await askStream()).text());
         assert.deepStrictEqual(streamCalls,[primary.modelId,fallback.modelId]);
-        assert.strictEqual(failover[0].data.model,fallback.modelId);
+        assert.strictEqual(failover.find(frame=>frame.event==='meta')!.data.model,fallback.modelId);
         assert.deepStrictEqual(await db.get("SELECT status,error_code FROM ai_usage_logs WHERE project_id=? AND task_type='qa' AND model=? AND error_code='FIRST_TOKEN_TIMEOUT'",[project2.id,primary.modelId]),{status:'fallback',error_code:'FIRST_TOKEN_TIMEOUT'});
         scenario = 'interrupt'; streamCalls.length = 0;
         const partial = parseTestSse(await (await askStream()).text());
@@ -2378,13 +2435,16 @@ async function runE2E() {
         assert.deepStrictEqual(await db.get("SELECT status,error_code FROM ai_usage_logs WHERE project_id=? AND task_type='qa' AND model=? AND error_code='STREAM_INTERRUPTED'",[project2.id,primary.modelId]),{status:'fallback',error_code:'STREAM_INTERRUPTED'});
         scenario = 'json';
         const json = parseTestSse(await (await askStream()).text());
-        assert.deepStrictEqual(json.map(frame=>frame.event),['meta','thinking','done']);
+        assert.deepStrictEqual(json.map(frame=>frame.event),['step','meta','thinking','done']);
         assert.strictEqual(json.at(-1)!.data.thinking,'只有思考');
         scenario = 'abort'; streamCalls.length = 0;
         const closed = new Promise<void>(resolve => { upstreamClosed = resolve; });
         const controller = new AbortController();
         const streaming = await askStream(controller.signal);
-        await streaming.body!.getReader().read(); controller.abort();
+        const reader=streaming.body!.getReader();
+        let received='';
+        while(!received.includes('部分正文')) received+=new TextDecoder().decode((await reader.read()).value);
+        controller.abort();
         await Promise.race([closed,sleep(1000).then(() => { throw new Error('Upstream did not cancel within 1s'); })]);
         let aborted;
         for (let attempt=0;attempt<30 && !aborted;attempt++) {
@@ -2394,6 +2454,30 @@ async function runE2E() {
         assert.deepStrictEqual(aborted,{status:'aborted',error_code:'CLIENT_ABORTED'});
         assert.deepStrictEqual(streamCalls,[primary.modelId]);
       } finally { if (priorTimeout === undefined) delete process.env.AI_FIRST_TOKEN_TIMEOUT_MS; else process.env.AI_FIRST_TOKEN_TIMEOUT_MS = priorTimeout; }
+      for (const mode of ['wiki-tools','wiki-router']) {
+        scenario=mode;wikiRequests.length=0;
+        const frames=parseTestSse(await (await reviewStream('核对 index.html')).text());
+        const done=frames.at(-1)!.data;
+        assert.strictEqual(done.answer,'已核对 Wiki 证据。');
+        assert.deepStrictEqual(done.steps,frames.filter(frame=>frame.event==='step').map(frame=>frame.data));
+        assert.ok(done.steps.some((step:any)=>step.type==='wiki_search'));
+        assert.ok(done.steps.some((step:any)=>step.type==='wiki_read'));
+        assert.ok(done.citations.some((citation:any)=>citation.pagePath==='index.html'));
+        const initial=JSON.stringify(wikiRequests[0].messages);
+        assert.ok(initial.includes('Wiki index') && !initial.includes('<html') && !initial.includes('保留手工文档'));
+        assert.strictEqual(wikiRequests[0].tools.length,4);
+        if (mode==='wiki-tools') {
+          assert.strictEqual(wikiRequests.length,3);
+          const assistant=wikiRequests[2].messages.filter((message:any)=>message.tool_calls);
+          assert.deepStrictEqual(assistant.map((message:any)=>message.reasoning_content),['查证0','查证1']);
+          assert.deepStrictEqual(wikiRequests[2].messages.filter((message:any)=>message.role==='tool').map((message:any)=>message.tool_call_id),['call-0','call-1']);
+        } else {
+          assert.strictEqual(wikiRequests.length,2);
+          assert.strictEqual(wikiRequests[1].tools,undefined);
+          assert.match(wikiRequests[1].messages.at(-1).content,/retrieved wiki pages/);
+        }
+      }
+      scenario='';
       const conflict = await aiAdmin('DELETE',`models/${fallback.id}`,undefined,409);
       assert.deepStrictEqual(conflict.boundScenes,['qa']);
       const defaultConflict=await aiAdmin('DELETE',`models/${primary.id}`,undefined,409);
@@ -2492,8 +2576,14 @@ async function verifyPanoramaLayouts(base:string, adminHeaders:Record<string,str
     'page:unknown':{x:1,y:2},'req:unknown':{x:1,y:2},['__proto__']:{x:1,y:2},constructor:{x:1,y:2},prototype:{x:1,y:2}};
   const saved = await patch({cardOffsets:dirty});
   assert.strictEqual(saved.headers.get('cache-control'),'no-store');
-  assert.deepStrictEqual(await checked(saved),{ok:true,version:1,cardOffsets:expected});
+  assert.deepStrictEqual(await checked(saved),{ok:true,version:1,cardOffsets:expected,viewport:null});
   assert.deepStrictEqual(await graph(),{...original,cardOffsets:expected});
+  const viewport={x:50000,y:-1.3,scale:0.15};
+  assert.deepStrictEqual(await checked(await patch({viewport:{x:50001,y:-1.29,scale:0.02}})),{ok:true,version:1,cardOffsets:expected,viewport});
+  assert.deepStrictEqual((await checked(await patch({viewport:null}))).cardOffsets,expected);
+  assert.ok(!Object.hasOwn(await graph(),'viewport'));
+  assert.deepStrictEqual((await checked(await patch({viewport,cardOffsets:expected}))).viewport,viewport);
+  assert.strictEqual((await patch({viewport:{x:0,y:0,scale:'1'}})).status,400);
   for (const offsets of [null,undefined,[],false,many]) assert.strictEqual((await checked(await patch({cardOffsets:offsets}),400)).error,'INVALID_LAYOUT');
   for (const version of [0,1.5,'1',2147483648,Number.MAX_SAFE_INTEGER+1]) assert.strictEqual((await checked(await patch({cardOffsets:{},version}),400)).error,'INVALID_VERSION');
   assert.strictEqual((await checked(await patch({cardOffsets:{},version:99}),404)).error,'VERSION_NOT_FOUND');
@@ -2514,11 +2604,12 @@ async function verifyPanoramaLayouts(base:string, adminHeaders:Record<string,str
 
   assert.strictEqual(await publish(id),id);
   assert.deepStrictEqual((await graph()).cardOffsets,retained);
-  assert.deepStrictEqual(await checked(await patch(reset)),{ok:true,version:2,cardOffsets:{}});
+  assert.deepStrictEqual((await graph()).viewport,viewport);
+  assert.deepStrictEqual(await checked(await patch(reset)),{ok:true,version:2,cardOffsets:{},viewport});
   assert.ok(!Object.hasOwn(await graph(),'cardOffsets'));
   const rollback = await checked(await fetch(`${projectUrl}/rollback`,{method:'POST',headers,body:JSON.stringify({targetVersion:1})}));
-  assert.deepStrictEqual(rollback.project.panorama,{...original,cardOffsets:expected});
-  assert.deepStrictEqual(await checked(await patch({cardOffsets:retained,version:2})),{ok:true,version:2,cardOffsets:retained});
+  assert.deepStrictEqual(rollback.project.panorama,{...original,cardOffsets:expected,viewport});
+  assert.deepStrictEqual(await checked(await patch({cardOffsets:retained,version:2})),{ok:true,version:2,cardOffsets:retained,viewport});
   assert.deepStrictEqual((await graph()).cardOffsets,expected);
 
   const userUrl = `${base}/api/admin/v1/users/${owner}`;
@@ -3427,8 +3518,9 @@ async function verifySandboxVisitorAccess(baseUrl: string, project: { id: string
     assert.strictEqual(stream.headers.get('access-control-allow-origin'),'*');
     assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
     const localFrames = parseTestSse(await stream.text());
-    assert.deepStrictEqual(localFrames.map(frame=>frame.event),['meta','delta','done']);
-    assert.deepStrictEqual(localFrames[0].data,{source:'local_rules',degraded:true});
+    assert.deepStrictEqual(localFrames.filter(frame=>frame.event!=='step').map(frame=>frame.event),['meta','delta','done']);
+    assert.deepStrictEqual(localFrames.find(frame=>frame.event==='meta')!.data,{source:'local_rules',degraded:true});
+    assert.deepStrictEqual(localFrames.at(-1)!.data.steps,localFrames.filter(frame=>frame.event==='step').map(frame=>frame.data));
     await sandboxDb.run("UPDATE projects SET status='deleted' WHERE id=?", [project.id]);
     try {
       assert.strictEqual((await fetch(manifestUrl, { headers: { Origin: 'null', 'X-Lingo-Visitor-Token': token } })).status, 403);

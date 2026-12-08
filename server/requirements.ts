@@ -41,12 +41,22 @@ export interface PanoramaCardOffset {
 }
 
 export type PanoramaCardOffsets = Record<string, PanoramaCardOffset>;
+export interface PanoramaViewport { x: number; y: number; scale: number }
+
+export function sanitizeViewport(raw: unknown): PanoramaViewport | undefined {
+  if (!raw || typeof raw !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(raw))) return;
+  const { x, y, scale } = raw as PanoramaViewport;
+  if (![x, y, scale].every(Number.isFinite)) return;
+  const coord = (value: number) => Number(Math.max(-50000, Math.min(50000, value)).toFixed(1));
+  return {x: coord(x), y: coord(y), scale: Number(Math.max(0.15, Math.min(2.5, scale)).toFixed(4))};
+}
 
 export interface PanoramaGraphWithRequirements {
   nodes: PanoramaNode[];
   edges: PanoramaEdge[];
   requirements: PanoramaRequirement[];
   cardOffsets?: PanoramaCardOffsets;
+  viewport?: PanoramaViewport;
 }
 
 export function sanitizeCardOffsets(raw: unknown, validNodeIds?: Set<string>, validReqIds?: Set<string>): PanoramaCardOffsets | undefined {
@@ -291,7 +301,8 @@ export function ensurePanorama(rawPanorama: unknown, entryFile: string): Panoram
       }))
     : deriveRequirements({ nodes, edges }, entryFile);
   const cardOffsets = sanitizeCardOffsets(source.cardOffsets, new Set(nodes.map(node => node.id)), new Set(requirements.map(requirement => requirement.id)));
-  return { nodes, edges, requirements, ...(cardOffsets ? { cardOffsets } : {}) };
+  const viewport = sanitizeViewport(source.viewport);
+  return { nodes, edges, requirements, ...(cardOffsets ? { cardOffsets } : {}), ...(viewport ? {viewport} : {}) };
 }
 
 export function toRequirementBriefs(requirements: PanoramaRequirement[]): ProjectRequirementBrief[] {

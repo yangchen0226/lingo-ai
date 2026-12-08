@@ -5,6 +5,7 @@ import {
   PanoramaEdge,
   PanoramaNode,
   PanoramaRequirement,
+  PanoramaViewport,
   resolvePanoramaRequirements,
   ReviewPin
 } from './api';
@@ -21,10 +22,75 @@ const PAD_TOP = 26;
 const BAND_GAP = 56;
 const PAD_BOTTOM_BASE = 32;
 
-const MIN_SCALE = 0.2;
-const MAX_SCALE = 2.0;
+const MIN_SCALE = 0.15;
+const MAX_SCALE = 2.5;
 const DRAG_THRESHOLD = 6;
 const MAX_OFFSET = 2000;
+const VIEWPORT_STORAGE_PREFIX = 'lingo_panorama_vp:';
+const VIEWPORT_DEBOUNCE_MS = 280;
+
+function sanitizeViewport(raw: unknown): PanoramaViewport | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { x?: unknown; y?: unknown; scale?: unknown };
+  if (
+    typeof obj.x !== 'number' ||
+    typeof obj.y !== 'number' ||
+    typeof obj.scale !== 'number' ||
+    !Number.isFinite(obj.x) ||
+    !Number.isFinite(obj.y) ||
+    !Number.isFinite(obj.scale)
+  ) {
+    return null;
+  }
+  if (obj.scale < MIN_SCALE || obj.scale > MAX_SCALE) return null;
+  return {
+    x: Math.round(obj.x * 100) / 100,
+    y: Math.round(obj.y * 100) / 100,
+    scale: Math.round(obj.scale * 10000) / 10000
+  };
+}
+
+function readCachedViewport(layoutKey: string): PanoramaViewport | null {
+  if (!layoutKey || typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(`${VIEWPORT_STORAGE_PREFIX}${layoutKey}`);
+    if (!raw) return null;
+    return sanitizeViewport(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedViewport(layoutKey: string, viewport: PanoramaViewport | null): void {
+  if (!layoutKey || typeof window === 'undefined') return;
+  try {
+    const storageKey = `${VIEWPORT_STORAGE_PREFIX}${layoutKey}`;
+    if (viewport === null) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      const clean = sanitizeViewport(viewport);
+      if (clean) {
+        window.localStorage.setItem(storageKey, JSON.stringify(clean));
+      }
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode restrictions
+  }
+}
+
+function resolveSavedViewport(
+  serverViewport: PanoramaViewport | null | undefined,
+  layoutKey: string
+): { viewport: PanoramaViewport | null; source: 'server' | 'reset' | 'cache' | 'none' } {
+  if (serverViewport === null) {
+    writeCachedViewport(layoutKey, null);
+    return { viewport: null, source: 'reset' };
+  }
+  const fromServer = sanitizeViewport(serverViewport);
+  if (fromServer) return { viewport: fromServer, source: 'server' };
+  const cached = readCachedViewport(layoutKey);
+  return cached ? { viewport: cached, source: 'cache' } : { viewport: null, source: 'none' };
+}
 
 type DragKey = `page:${string}` | `req:${string}`;
 
@@ -176,6 +242,7 @@ function isInsideScrollableDescendant(target: EventTarget | null, boundary: HTML
 
 interface PanoramaGraphProps {
   projectKey?: string;
+  layoutKey?: string;
   nodes: PanoramaNode[];
   edges: PanoramaEdge[];
   entryFile: string;
@@ -185,7 +252,11 @@ interface PanoramaGraphProps {
   selectedRequirementId?: string | null;
   focusRequest?: { projectKey: string; requirementId: string; seq: number } | null;
   initialCardOffsets?: PanoramaCardOffsets;
+  initialViewport?: PanoramaViewport | null;
   onSaveCardOffsets?: (offsets: PanoramaCardOffsets) => void;
+  onSaveViewport?: (viewport: PanoramaViewport | null) => void;
+  onConsumeFocusRequest?: (seq: number) => void;
+  registerFlushViewport?: (fn: (() => void) | null) => void;
   onSelectRequirement?: (id: string | null) => void;
   onOpenPage: (path: string) => void;
   onOpenPagePins?: (path: string) => void;
@@ -248,6 +319,7 @@ function FolderBadgeIcon() {
 
 export function PanoramaGraph({
   projectKey,
+  layoutKey,
   nodes,
   edges,
   entryFile,
@@ -257,17 +329,33 @@ export function PanoramaGraph({
   selectedRequirementId,
   focusRequest,
   initialCardOffsets,
+  initialViewport,
   onSaveCardOffsets,
+  onSaveViewport,
+  onConsumeFocusRequest,
+  registerFlushViewport,
   onSelectRequirement,
   onOpenPage,
   onOpenPagePins
 }: PanoramaGraphProps) {
   const t = I18N[lang];
+  const effectiveLayoutKey = layoutKey || projectKey || '';
+  const initialResolved = useMemo(
+    () => resolveSavedViewport(initialViewport, effectiveLayoutKey),
+    // Only used for zero-flicker initial mount state; subsequent project/version changes are handled in effects
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const initialRestoredViewport = initialResolved.viewport;
+
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredReqId, setHoveredReqId] = useState<string | null>(null);
   const [internalSelectedReqId, setInternalSelectedReqId] = useState<string | null>(null);
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [scale, setScale] = useState(() => initialRestoredViewport?.scale ?? 1);
+  const [pan, setPan] = useState(() =>
+    initialRestoredViewport ? { x: initialRestoredViewport.x, y: initialRestoredViewport.y } : { x: 0, y: 0 }
+  );
+  const [hasSavedViewport, setHasSavedViewport] = useState(() => Boolean(initialRestoredViewport));
   const [isDragging, setIsDragging] = useState(false);
   const [isAnimating, setIsAnimating] = useState(false);
   const [draggingKey, setDraggingKey] = useState<DragKey | null>(null);
@@ -275,21 +363,47 @@ export function PanoramaGraph({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
-  const transformRef = useRef({ scale: 1, x: 0, y: 0 });
+  const transformRef = useRef(
+    initialRestoredViewport
+      ? { scale: initialRestoredViewport.scale, x: initialRestoredViewport.x, y: initialRestoredViewport.y }
+      : { scale: 1, x: 0, y: 0 }
+  );
+  const effectiveLayoutKeyRef = useRef<string>(effectiveLayoutKey);
+  effectiveLayoutKeyRef.current = effectiveLayoutKey;
   const initialCardOffsetsRef = useRef<PanoramaCardOffsets | undefined>(initialCardOffsets);
   initialCardOffsetsRef.current = initialCardOffsets;
   const lastInitialCardOffsetsRef = useRef<PanoramaCardOffsets | undefined>(initialCardOffsets);
+  const initialViewportRef = useRef<PanoramaViewport | null | undefined>(initialViewport);
+  initialViewportRef.current = initialViewport;
+  const lastInitialViewportRef = useRef<PanoramaViewport | null | undefined>(initialViewport);
   const onSaveCardOffsetsRef = useRef<((offsets: PanoramaCardOffsets) => void) | undefined>(
     onSaveCardOffsets
   );
   onSaveCardOffsetsRef.current = onSaveCardOffsets;
+  const onSaveViewportRef = useRef<((viewport: PanoramaViewport | null) => void) | undefined>(
+    onSaveViewport
+  );
+  onSaveViewportRef.current = onSaveViewport;
+  const onConsumeFocusRequestRef = useRef<((seq: number) => void) | undefined>(
+    onConsumeFocusRequest
+  );
+  onConsumeFocusRequestRef.current = onConsumeFocusRequest;
+  const viewportSaveTimerRef = useRef<number | null>(null);
+  const pendingViewportSaveRef = useRef<{
+    layoutKey: string;
+    viewport: PanoramaViewport | null;
+    saveFn: ((viewport: PanoramaViewport | null) => void) | undefined;
+  } | null>(null);
   const touchDragRef = useRef<boolean>(false);
-  const userInteractedRef = useRef(false);
+  // Tracks whether the user has actively gestured in this mount (distinct from cache/server hydration)
+  const userGesturedRef = useRef(false);
+  const userInteractedRef = useRef(Boolean(initialRestoredViewport));
   const suppressClickRef = useRef(false);
   const suppressTimerRef = useRef<number | null>(null);
   const animTimerRef = useRef<number | null>(null);
   const fitRafRef = useRef<number | null>(null);
   const lastProjectKeyRef = useRef<string | undefined>(projectKey);
+  const lastLayoutKeyRef = useRef<string>(effectiveLayoutKey);
   const lastGraphKeyRef = useRef<string>('');
   const lastFocusSeqRef = useRef<number>(-1);
 
@@ -783,8 +897,73 @@ export function PanoramaGraph({
     }, 360);
   }, []);
 
+  const clearPendingViewportSave = useCallback(() => {
+    if (viewportSaveTimerRef.current !== null) {
+      window.clearTimeout(viewportSaveTimerRef.current);
+      viewportSaveTimerRef.current = null;
+    }
+    pendingViewportSaveRef.current = null;
+  }, []);
+
+  const commitViewportSave = useCallback(
+    (viewport: PanoramaViewport | null) => {
+      clearPendingViewportSave();
+      const key = effectiveLayoutKeyRef.current;
+      const sanitized = viewport === null ? null : sanitizeViewport(viewport);
+      if (viewport !== null && !sanitized) return;
+      writeCachedViewport(key, sanitized);
+      setHasSavedViewport(sanitized !== null);
+      if (sanitized !== null) {
+        userGesturedRef.current = true;
+        userInteractedRef.current = true;
+      } else {
+        userGesturedRef.current = false;
+      }
+      onSaveViewportRef.current?.(sanitized);
+    },
+    [clearPendingViewportSave]
+  );
+
+  const flushPendingViewportSave = useCallback(() => {
+    if (viewportSaveTimerRef.current !== null) {
+      window.clearTimeout(viewportSaveTimerRef.current);
+      viewportSaveTimerRef.current = null;
+    }
+    const pending = pendingViewportSaveRef.current;
+    pendingViewportSaveRef.current = null;
+    if (!pending) return;
+    writeCachedViewport(pending.layoutKey, pending.viewport);
+    pending.saveFn?.(pending.viewport);
+  }, []);
+
+  const scheduleViewportSave = useCallback(
+    (viewport: PanoramaViewport) => {
+      const clean = sanitizeViewport(viewport);
+      if (!clean) return;
+      const key = effectiveLayoutKeyRef.current;
+      writeCachedViewport(key, clean);
+      setHasSavedViewport(true);
+      userGesturedRef.current = true;
+      pendingViewportSaveRef.current = {
+        layoutKey: key,
+        viewport: clean,
+        saveFn: onSaveViewportRef.current
+      };
+      if (viewportSaveTimerRef.current !== null) {
+        window.clearTimeout(viewportSaveTimerRef.current);
+      }
+      viewportSaveTimerRef.current = window.setTimeout(() => {
+        flushPendingViewportSave();
+      }, VIEWPORT_DEBOUNCE_MS);
+    },
+    [flushPendingViewportSave]
+  );
+
   useEffect(() => {
+    registerFlushViewport?.(flushPendingViewportSave);
     return () => {
+      registerFlushViewport?.(null);
+      flushPendingViewportSave();
       cancelActiveCardDrag(false);
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
@@ -793,7 +972,7 @@ export function PanoramaGraph({
         window.cancelAnimationFrame(fitRafRef.current);
       }
     };
-  }, [cancelActiveCardDrag]);
+  }, [cancelActiveCardDrag, flushPendingViewportSave, registerFlushViewport]);
 
   // Escape rolls back an active mouse/pen/touch card drag to its starting offset
   useEffect(() => {
@@ -804,6 +983,13 @@ export function PanoramaGraph({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [cancelActiveCardDrag]);
+
+  const cancelScheduledFit = useCallback(() => {
+    if (fitRafRef.current !== null) {
+      window.cancelAnimationFrame(fitRafRef.current);
+      fitRafRef.current = null;
+    }
+  }, []);
 
   const scheduleFit = useCallback((fn: () => void) => {
     if (fitRafRef.current !== null) {
@@ -847,12 +1033,12 @@ export function PanoramaGraph({
   }, []);
 
   const fitToView = useCallback(
-    (resetInteraction = false, animate = false) => {
+    (resetInteraction = false, animate = false): boolean => {
       const el = viewportRef.current;
-      if (!el) return;
+      if (!el) return false;
       const vw = el.clientWidth;
       const vh = el.clientHeight;
-      if (vw <= 0 || vh <= 0) return;
+      if (vw <= 0 || vh <= 0) return false;
 
       const { minX: bMinX, minY: bMinY, width: bw, height: bh } = viewBoundsRef.current;
       const isCompact = vw < 640;
@@ -879,6 +1065,7 @@ export function PanoramaGraph({
         userInteractedRef.current = false;
       }
       applyTransform(nextScale, nextX, nextY, animate);
+      return true;
     },
     [applyTransform]
   );
@@ -971,10 +1158,13 @@ export function PanoramaGraph({
       const rawY = focalY - gy * nextScale;
       const clamped = clampPan(rawX, rawY, nextScale, vw, vh);
 
+      cancelScheduledFit();
+      userGesturedRef.current = true;
       userInteractedRef.current = true;
       applyTransform(nextScale, clamped.x, clamped.y, false);
+      scheduleViewportSave({ x: clamped.x, y: clamped.y, scale: nextScale });
     },
-    [applyTransform, clampPan, triggerAnimate]
+    [applyTransform, cancelScheduledFit, clampPan, scheduleViewportSave, triggerAnimate]
   );
 
   const stepZoom = useCallback(
@@ -1020,13 +1210,19 @@ export function PanoramaGraph({
   ]);
 
   useEffect(() => {
-    const projectChanged = projectKey !== lastProjectKeyRef.current;
+    const projectChanged =
+      projectKey !== lastProjectKeyRef.current || effectiveLayoutKey !== lastLayoutKeyRef.current;
     const structureChanged = projectChanged || graphKey !== lastGraphKeyRef.current;
     const hasPendingFocus =
       Boolean(focusRequest) &&
       focusRequest!.projectKey === projectKey &&
       focusRequest!.seq !== lastFocusSeqRef.current &&
       layout.bandById.has(focusRequest!.requirementId);
+
+    if (projectChanged) {
+      flushPendingViewportSave();
+      lastLayoutKeyRef.current = effectiveLayoutKey;
+    }
 
     if (hasPendingFocus && focusRequest) {
       if (structureChanged) {
@@ -1038,6 +1234,7 @@ export function PanoramaGraph({
       lastGraphKeyRef.current = graphKey;
       setInternalSelectedReqId(focusRequest.requirementId);
       onSelectRequirement?.(focusRequest.requirementId);
+      onConsumeFocusRequestRef.current?.(focusRequest.seq);
       const targetReqId = focusRequest.requirementId;
       scheduleFit(() => fitBand(targetReqId, true));
       return;
@@ -1045,10 +1242,11 @@ export function PanoramaGraph({
 
     if (structureChanged) {
       lastInitialCardOffsetsRef.current = initialCardOffsetsRef.current;
+      lastInitialViewportRef.current = initialViewportRef.current;
       hydrateCardOffsets(initialCardOffsetsRef.current);
       lastProjectKeyRef.current = projectKey;
+      lastLayoutKeyRef.current = effectiveLayoutKey;
       lastGraphKeyRef.current = graphKey;
-      userInteractedRef.current = false;
       if (projectChanged) {
         setInternalSelectedReqId(null);
       }
@@ -1056,20 +1254,60 @@ export function PanoramaGraph({
       if (curSelected && !layout.bandById.has(curSelected)) {
         setSelectedReq(null);
       }
-      scheduleFit(() => fitToView(true, false));
+      userGesturedRef.current = false;
+      const resolved = resolveSavedViewport(initialViewportRef.current, effectiveLayoutKey);
+      if (resolved.viewport) {
+        cancelScheduledFit();
+        userInteractedRef.current = true;
+        setHasSavedViewport(true);
+        if (resolved.source === 'server') {
+          writeCachedViewport(effectiveLayoutKey, resolved.viewport);
+        }
+        applyTransform(resolved.viewport.scale, resolved.viewport.x, resolved.viewport.y, false);
+      } else {
+        userInteractedRef.current = false;
+        setHasSavedViewport(false);
+        scheduleFit(() => fitToView(true, false));
+      }
     }
   }, [
     projectKey,
+    effectiveLayoutKey,
     graphKey,
     focusRequest,
     layout.bandById,
+    applyTransform,
+    cancelScheduledFit,
     fitBand,
     fitToView,
+    flushPendingViewportSave,
     hydrateCardOffsets,
     scheduleFit,
     onSelectRequirement,
     setSelectedReq
   ]);
+
+  // If server viewport arrives asynchronously before user gestures on the same layoutKey, apply it
+  useEffect(() => {
+    if (initialViewport === lastInitialViewportRef.current) return;
+    lastInitialViewportRef.current = initialViewport;
+    if (userGesturedRef.current) return;
+    if (initialViewport === null) {
+      cancelScheduledFit();
+      writeCachedViewport(effectiveLayoutKeyRef.current, null);
+      userInteractedRef.current = false;
+      setHasSavedViewport(false);
+      scheduleFit(() => fitToView(true, false));
+      return;
+    }
+    const valid = sanitizeViewport(initialViewport);
+    if (!valid) return;
+    cancelScheduledFit();
+    userInteractedRef.current = true;
+    setHasSavedViewport(true);
+    writeCachedViewport(effectiveLayoutKeyRef.current, valid);
+    applyTransform(valid.scale, valid.x, valid.y, false);
+  }, [initialViewport, applyTransform, cancelScheduledFit, fitToView, scheduleFit]);
 
   const reconcilePendingInitialOffsets = useCallback(() => {
     const incoming = initialCardOffsetsRef.current;
@@ -1086,6 +1324,30 @@ export function PanoramaGraph({
     cardOffsetsRef.current = sanitized;
     viewBoundsRef.current = computeViewBounds(currentLayout, sanitized);
     setCardOffsets(sanitized);
+  }, []);
+
+  const commitDraggedCardOffset = useCallback((dragKey: DragKey, finalOffset: CardOffset) => {
+    const incoming = initialCardOffsetsRef.current;
+    let baseOffsets = cardOffsetsRef.current;
+    if (incoming !== lastInitialCardOffsetsRef.current) {
+      lastInitialCardOffsetsRef.current = incoming;
+      const currentLayout = layoutRef.current;
+      baseOffsets = sanitizeIncomingOffsets(
+        incoming,
+        currentLayout.positions,
+        currentLayout.bandById
+      );
+    }
+    const merged = { ...baseOffsets } as Record<DragKey, CardOffset>;
+    if (finalOffset.x === 0 && finalOffset.y === 0) {
+      delete merged[dragKey];
+    } else {
+      merged[dragKey] = finalOffset;
+    }
+    cardOffsetsRef.current = merged;
+    viewBoundsRef.current = computeViewBounds(layoutRef.current, merged);
+    setCardOffsets(merged);
+    onSaveCardOffsetsRef.current?.(snapshotCleanOffsets(merged));
   }, []);
 
   // Sync updated initialCardOffsets on the same project (e.g. parent refetch or rollback)
@@ -1137,11 +1399,12 @@ export function PanoramaGraph({
       const nextH = entry.contentRect.height;
       if (nextW <= 0 || nextH <= 0) return;
       if (Math.abs(nextW - lastW) <= 1 && Math.abs(nextH - lastH) <= 1) return;
+      const hadPrevDimensions = lastW > 0 && lastH > 0;
       lastW = nextW;
       lastH = nextH;
       if (!userInteractedRef.current) {
         fitToView(false, false);
-      } else {
+      } else if (hadPrevDimensions) {
         const { scale: curScale, x: curX, y: curY } = transformRef.current;
         const clamped = clampPan(curX, curY, curScale, el.clientWidth, el.clientHeight);
         applyTransform(curScale, clamped.x, clamped.y, false);
@@ -1287,6 +1550,8 @@ export function PanoramaGraph({
         const t1 = e.touches[1];
         const mid = getTouchMidpoint(t0, t1);
         suppressClickRef.current = true;
+        cancelScheduledFit();
+        userGesturedRef.current = true;
         userInteractedRef.current = true;
         setIsDragging(true);
         touchState = {
@@ -1409,6 +1674,7 @@ export function PanoramaGraph({
             hadGesture &&
             (finalOffset.x !== touchState.startOffset.x ||
               finalOffset.y !== touchState.startOffset.y);
+          const dragKey = touchState.key;
           touchState = { mode: 'idle' };
           touchDragRef.current = false;
           setDraggingKey(null);
@@ -1416,7 +1682,7 @@ export function PanoramaGraph({
             scheduleClearSuppressClick();
           }
           if (offsetChanged) {
-            onSaveCardOffsetsRef.current?.(snapshotCleanOffsets(cardOffsetsRef.current));
+            commitDraggedCardOffset(dragKey, finalOffset);
           } else {
             reconcilePendingInitialOffsets();
           }
@@ -1444,6 +1710,8 @@ export function PanoramaGraph({
         setIsDragging(false);
         if (hadGesture) {
           scheduleClearSuppressClick();
+          const cur = transformRef.current;
+          commitViewportSave({ x: cur.x, y: cur.y, scale: cur.scale });
         }
       }
     };
@@ -1501,7 +1769,11 @@ export function PanoramaGraph({
     };
   }, [
     applyTransform,
+    cancelScheduledFit,
     clampPan,
+    commitDraggedCardOffset,
+    commitViewportSave,
+    reconcilePendingInitialOffsets,
     scheduleClearSuppressClick,
     setCardOffsetImmediate,
     triggerAnimate,
@@ -1598,13 +1870,14 @@ export function PanoramaGraph({
     };
     const offsetChanged =
       moved && (finalOffset.x !== drag.startOffset.x || finalOffset.y !== drag.startOffset.y);
+    const dragKey = drag.key;
     cardDragRef.current = null;
     if (moved) {
       setDraggingKey(null);
       scheduleClearSuppressClick();
     }
     if (offsetChanged) {
-      onSaveCardOffsetsRef.current?.(snapshotCleanOffsets(cardOffsetsRef.current));
+      commitDraggedCardOffset(dragKey, finalOffset);
     } else {
       reconcilePendingInitialOffsets();
     }
@@ -1664,6 +1937,8 @@ export function PanoramaGraph({
     if (!drag.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
       drag.moved = true;
       suppressClickRef.current = true;
+      cancelScheduledFit();
+      userGesturedRef.current = true;
       userInteractedRef.current = true;
       setIsDragging(true);
       try {
@@ -1691,6 +1966,8 @@ export function PanoramaGraph({
     const drag = pointerDragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     const moved = drag.moved;
+    const cur = transformRef.current;
+    const panDelta = Math.hypot(cur.x - drag.startPanX, cur.y - drag.startPanY);
     pointerDragRef.current = null;
     setIsDragging(false);
     if (moved) {
@@ -1702,6 +1979,9 @@ export function PanoramaGraph({
         // Ignore
       }
       scheduleClearSuppressClick();
+      if (panDelta > 1) {
+        commitViewportSave({ x: cur.x, y: cur.y, scale: cur.scale });
+      }
     }
   };
 
@@ -1765,11 +2045,21 @@ export function PanoramaGraph({
     scheduleFit(() => fitToView(true, true));
   };
 
+  const handleFitToViewClick = useCallback(() => {
+    if (fitToView(true, true)) {
+      const cur = transformRef.current;
+      userInteractedRef.current = true;
+      commitViewportSave({ x: cur.x, y: cur.y, scale: cur.scale });
+    }
+  }, [commitViewportSave, fitToView]);
+
   const handleResetLayout = useCallback(() => {
+    clearPendingViewportSave();
     resetCardOffsets();
-    scheduleFit(() => fitToView(true, true));
     onSaveCardOffsetsRef.current?.({});
-  }, [fitToView, resetCardOffsets, scheduleFit]);
+    commitViewportSave(null);
+    scheduleFit(() => fitToView(true, true));
+  }, [clearPendingViewportSave, commitViewportSave, fitToView, resetCardOffsets, scheduleFit]);
 
   // Effective endpoint helpers (each endpoint reads only its own card offset)
   const getPageEffectivePos = (nodeId: string, base: Positioned) => {
@@ -1925,7 +2215,7 @@ export function PanoramaGraph({
                 {t.flowViewAll}
               </button>
             )}
-            {hasCardOffsets && (
+            {(hasCardOffsets || hasSavedViewport) && (
               <button
                 type="button"
                 className="lg-flow-hud-btn lg-flow-reset-btn"
@@ -1974,7 +2264,7 @@ export function PanoramaGraph({
             <button
               type="button"
               className="lg-flow-zoom-fit"
-              onClick={() => fitToView(true, true)}
+              onClick={handleFitToViewClick}
             >
               {t.flowZoomFit}
             </button>

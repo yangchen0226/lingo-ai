@@ -6,6 +6,13 @@ export interface SafeMarkdownProps {
   text: string;
   lang?: Lang;
   className?: string;
+  headingIdPrefix?: string;
+}
+
+export interface MarkdownHeadingItem {
+  index: number;
+  id: string;
+  text: string;
 }
 
 type TableAlign = 'left' | 'center' | 'right';
@@ -334,7 +341,78 @@ const TOP_UL_RE = /^ {0,1}[-*+]\s+(.*)$/;
 const TOP_OL_RE = /^ {0,1}(\d+)\.\s+(.*)$/;
 const NESTED_UL_RE = /^(?: {2,}|\t+)[-*+]\s+(.*)$/;
 const NESTED_OL_RE = /^(?: {2,}|\t+)\d+\.\s+(.*)$/;
+const TASK_ITEM_RE = /^\[([ xX])\]\s+(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+function stripInlineSyntax(raw: string): string {
+  return raw
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\\([\\`*_{}[\]()#+\-.!|])/g, '$1')
+    .trim();
+}
+
+export function extractMarkdownH2Headings(
+  markdown: string,
+  idPrefix = 'prd-doc-h2'
+): MarkdownHeadingItem[] {
+  if (!markdown || markdown.length > MAX_MARKDOWN_LENGTH) return [];
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const headings: MarkdownHeadingItem[] = [];
+  let idx = 0;
+  let h2Seq = 0;
+  let approxBlocks = 0;
+
+  while (idx < lines.length && approxBlocks < MAX_BLOCKS) {
+    const line = lines[idx];
+    if (!line.trim()) {
+      idx += 1;
+      continue;
+    }
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1][0];
+      const markerLen = fenceMatch[1].length;
+      const closeRe = new RegExp(`^ {0,3}${markerChar === '`' ? '`' : '~'}{${markerLen},}\\s*$`);
+      idx += 1;
+      while (idx < lines.length && !closeRe.test(lines[idx])) {
+        idx += 1;
+      }
+      if (idx < lines.length && closeRe.test(lines[idx])) {
+        idx += 1;
+      }
+      approxBlocks += 1;
+      continue;
+    }
+
+    const headingMatch = line.match(HEADING_RE);
+    if (headingMatch) {
+      if (headingMatch[1].length === 2) {
+        const cleanText = stripInlineSyntax(headingMatch[2]);
+        if (cleanText) {
+          headings.push({
+            index: h2Seq,
+            id: `${idPrefix}-${h2Seq}`,
+            text: cleanText
+          });
+          h2Seq += 1;
+        }
+      }
+      approxBlocks += 1;
+      idx += 1;
+      continue;
+    }
+    approxBlocks += 1;
+    idx += 1;
+    while (idx < lines.length && lines[idx].trim() && !HEADING_RE.test(lines[idx]) && !FENCE_OPEN_RE.test(lines[idx])) {
+      idx += 1;
+    }
+  }
+
+  return headings;
+}
 
 function splitTableCells(line: string): string[] {
   let trimmed = line.trim();
@@ -439,7 +517,8 @@ function renderBlocks(
   markdown: string,
   uiLang: Lang,
   keyPrefix: string,
-  depth = 0
+  depth = 0,
+  headingIdPrefix?: string
 ): React.ReactNode[] {
   if (depth >= MAX_BLOCK_DEPTH || markdown.length > MAX_MARKDOWN_LENGTH) {
     return renderPlainParagraphs(markdown, keyPrefix);
@@ -449,6 +528,7 @@ function renderBlocks(
   const blocks: React.ReactNode[] = [];
   let idx = 0;
   let seq = 0;
+  let h2Seq = 0;
 
   while (idx < lines.length) {
     if (blocks.length >= MAX_BLOCKS) {
@@ -555,10 +635,24 @@ function renderBlocks(
       const text = headingMatch[2];
       const k = `${keyPrefix}-h-${seq++}`;
       const children = parseInline(text, k);
-      if (level === 1) blocks.push(<h1 key={k} className="lg-md-h1">{children}</h1>);
-      else if (level === 2) blocks.push(<h2 key={k} className="lg-md-h2">{children}</h2>);
-      else if (level === 3) blocks.push(<h3 key={k} className="lg-md-h3">{children}</h3>);
-      else blocks.push(<h4 key={k} className="lg-md-h4">{children}</h4>);
+      if (level === 1) {
+        blocks.push(<h1 key={k} className="lg-md-h1">{children}</h1>);
+      } else if (level === 2) {
+        const cleanText = stripInlineSyntax(text);
+        const headingId =
+          depth === 0 && headingIdPrefix && cleanText
+            ? `${headingIdPrefix}-${h2Seq++}`
+            : undefined;
+        blocks.push(
+          <h2 key={k} id={headingId} className="lg-md-h2">
+            {children}
+          </h2>
+        );
+      } else if (level === 3) {
+        blocks.push(<h3 key={k} className="lg-md-h3">{children}</h3>);
+      } else {
+        blocks.push(<h4 key={k} className="lg-md-h4">{children}</h4>);
+      }
       idx += 1;
       continue;
     }
@@ -632,12 +726,41 @@ function renderBlocks(
         break;
       }
 
+      const renderListContent = (rawText: string, k: string, isUl: boolean) => {
+        if (isUl) {
+          const taskMatch = rawText.match(TASK_ITEM_RE);
+          if (taskMatch) {
+            const checked = taskMatch[1].toLowerCase() === 'x';
+            return {
+              isTask: true,
+              node: (
+                <span className="lg-md-task-row">
+                  <span
+                    className={`lg-md-check${checked ? ' is-checked' : ''}`}
+                    aria-hidden="true"
+                  >
+                    {checked ? '✓' : ''}
+                  </span>
+                  <span className={`lg-md-task-text${checked ? ' is-checked' : ''}`}>
+                    {parseInline(taskMatch[2], k)}
+                  </span>
+                </span>
+              )
+            };
+          }
+        }
+        return { isTask: false, node: parseInline(rawText, k) };
+      };
+
       const listKey = `${keyPrefix}-${kind}-${seq++}`;
+      let hasTaskItems = false;
       const renderedItems = items.map((item, ii) => {
         const ik = `${listKey}-i-${ii}`;
+        const parsed = renderListContent(item.content, ik, kind === 'ul');
+        if (parsed.isTask) hasTaskItems = true;
         return (
-          <li key={ik}>
-            {parseInline(item.content, ik)}
+          <li key={ik} className={parsed.isTask ? 'lg-md-task-item' : undefined}>
+            {parsed.node}
             {item.children.length > 0 &&
               (item.childKind === 'ol' ? (
                 <ol className="lg-md-ol lg-md-nested">
@@ -647,9 +770,14 @@ function renderBlocks(
                 </ol>
               ) : (
                 <ul className="lg-md-ul lg-md-nested">
-                  {item.children.map((sub, si) => (
-                    <li key={si}>{parseInline(sub, `${ik}-s-${si}`)}</li>
-                  ))}
+                  {item.children.map((sub, si) => {
+                    const subParsed = renderListContent(sub, `${ik}-s-${si}`, true);
+                    return (
+                      <li key={si} className={subParsed.isTask ? 'lg-md-task-item' : undefined}>
+                        {subParsed.node}
+                      </li>
+                    );
+                  })}
                 </ul>
               ))}
           </li>
@@ -664,7 +792,7 @@ function renderBlocks(
         );
       } else {
         blocks.push(
-          <ul key={listKey} className="lg-md-ul">
+          <ul key={listKey} className={`lg-md-ul${hasTaskItems ? ' is-task-list' : ''}`}>
             {renderedItems}
           </ul>
         );
@@ -696,16 +824,19 @@ function renderBlocks(
 }
 
 export const SafeMarkdown = memo(
-  function SafeMarkdown({ text, lang = 'zh', className }: SafeMarkdownProps) {
+  function SafeMarkdown({ text, lang = 'zh', className, headingIdPrefix }: SafeMarkdownProps) {
     const rendered = useMemo(() => {
       if (!text) return null;
-      return renderBlocks(text, lang, 'md');
-    }, [text, lang]);
+      return renderBlocks(text, lang, 'md', 0, headingIdPrefix);
+    }, [text, lang, headingIdPrefix]);
 
     if (!rendered) return null;
 
     return <div className={`lg-md${className ? ` ${className}` : ''}`}>{rendered}</div>;
   },
   (prev, next) =>
-    prev.text === next.text && prev.lang === next.lang && prev.className === next.className
+    prev.text === next.text &&
+    prev.lang === next.lang &&
+    prev.className === next.className &&
+    prev.headingIdPrefix === next.headingIdPrefix
 );

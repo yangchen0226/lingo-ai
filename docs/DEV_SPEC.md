@@ -12,7 +12,7 @@
 | **包解析与安全引擎** | **Multer + AdmZip + Cheerio** | 流式解压校验防 Zip 炸弹與路径穿越（`../`）；使用 Cheerio 服务端高速提取 HTML DOM 树、表单控件与 `<a href>` / `onclick` 跳转关系，生成带触发文案的页面关联图谱 |
 | **数据库层** | **PostgreSQL 16（生产首选） / SQLite（单机零配置兜底）** | 统一异步 SQL 仓储层：Docker Compose 生产环境默认挂载 **PostgreSQL 16**；单机裸跑或开发测试自动回退持久化 SQLite，开箱即用 |
 | **认证与短信** | **JWT (`HttpOnly` Cookie + Bearer) + Scrypt 哈希 + 可插拔短信网关** | 支持阿里云/腾讯云短信通道配置，并提供限流防刷（60s/手机号，IP 速率限制） |
-| **大模型接入** | **OpenAI 兼容接口（DeepSeek / Qwen / GPT / NewAPI）+ 本地规则引擎双模** | 配置 `LLM_API_KEY` 与 `LLM_BASE_URL` 即调用真实大模型生成 PRD 与 RAG 问答；未配置时自动启用高可用 DOM 规则引擎兜底 |
+| **大模型接入** | **OpenAI 兼容接口 + 本地规则引擎** | `LLM_MODEL` 默认 `deepseek-v4.1-flash`。配置 `LLM_API_KEY` 与 `LLM_BASE_URL` 调用大模型生成 PRD 和 Wiki 问答，未配置时使用本地规则。 |
 | **反向代理与部署** | **Docker + Docker Compose + Nginx** | 支持 HTTPS 证书卸载、Gzip/Brotli 静态加速、大文件上传流控，以及主站域与预览沙箱域隔离 |
 
 ---

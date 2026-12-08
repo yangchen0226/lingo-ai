@@ -68,8 +68,8 @@ const signature = (purpose:string) => restart(secret(str(token(purpose),32,128))
 const channels = ['feishu','dingtalk','wecom','slack','email'];
 const plans = 'free pro team enterprise';
 const versionTag = str('v1.0',4,32,'^v\\d+\\.\\d+$');
-const routes = Object.fromEntries(Object.entries({pin_analyze:'gpt-4o-mini',prd_generate:'gpt-4o',qa:'gpt-4o-mini',owner_review:'gpt-4o'})
-  .map(([task,model]) => [task,{provider:'openai',model}]));
+const routes = Object.fromEntries(['pin_analyze','prd_generate','qa','owner_review']
+  .map(task => [task,{provider:'deepseek',model:'deepseek-v4.1-flash'}]));
 const extensions = 'html htm css js mjs cjs json svg png jpg jpeg gif webp avif ico woff woff2 ttf otf eot txt md xml pdf mp4 webm mp3 wav map'.split(' ').map(ext => '.'+ext);
 
 export const CONFIG_REGISTRY: ConfigDefinition[] = [];
@@ -139,9 +139,9 @@ register('sms','sms',[
 register('ai','ai',[
   ['routes','任务模型路由表',json(routes)],...Object.entries(routes).map(([task,route]) => [`route.${task}`,`${({pin_analyze:'批注分析',prd_generate:'PRD 生成',qa:'原型问答',owner_review:'作者评审'} as Record<string,string>)[task]}模型路由`,json(route)] as Entry),
   ['response_format_json','请求 JSON 格式响应',bool(true)],['llm_api_key','模型服务密钥',secret(str('',8,256)),'LLM_API_KEY'],
-  ['llm_base_url','模型服务基址',url('https://api.openai.com/v1'),'LLM_BASE_URL'],['llm_model_default','默认模型名',str('gpt-4o-mini',1,64),'LLM_MODEL'],
-  ['temperature','采样温度',num(0.2,0,2,0.05)],['top_p','核采样概率',num(1,0.1,1,0)],['max_tokens','单次生成 token 上限',num(2048,256,8192)],
-  ['timeout_ms','模型请求超时（毫秒）',num(30000,3000,120000)],['retry_count','模型请求重试次数',num(1,0,3)],['retry_backoff_ms','重试退避基数',num(800,200,5000)],
+  ['llm_base_url','模型服务基址',url('https://api.deepseek.com/v1'),'LLM_BASE_URL'],['llm_model_default','默认模型名',str('deepseek-v4.1-flash',1,64),'LLM_MODEL'],
+  ['temperature','采样温度',num(0.2,0,2,0.05)],['top_p','核采样概率',num(1,0.1,1,0)],['max_tokens','单次生成 token 上限',num(4096,256,16384)],
+  ['timeout_ms','模型请求超时（毫秒）',num(60000,3000,180000)],['retry_count','模型请求重试次数',num(1,0,3)],['retry_backoff_ms','重试退避基数',num(800,200,5000)],
   ['context_token_budget','请求上下文 token 预算',num(12000,1000,120000)],['pin_context_max_items','上下文最多批注数',num(40,1,200)],
   ['pin_content_max_chars','上下文中单条批注字符上限',num(400,50,2000)],['daily_tokens_free','免费用户每日额度',num(20000,1000,2000000)],
   ['daily_tokens_pro','专业用户每日额度',num(300000,1000,2000000)],['daily_tokens_team','团队席位每日额度',num(500000,1000,2000000)],
@@ -235,7 +235,7 @@ register('feature','feature',[
   ['anchor_selector_max_len','锚点选择器长度上限',num(1024,256,4096)],['anchor_route_key_max_len','路由标识长度上限',num(1024,256,4096)],
   ['anchor_text_max_len','锚点指纹文本上限',num(160,32,512)],['pin_author_max_len','批注作者称呼上限',num(32,8,64)],
   ['prd_max_rules_per_doc','每份 PRD 规范条数上限',num(80,10,300)],['prd_rule_title_max_len','规范标题长度上限',num(160,40,300)],
-  ['prd_rule_desc_max_len','规范描述长度上限',num(2000,200,10000)],['ai_ask_max_chars','访客提问字数上限',num(500,100,2000)],
+  ['prd_rule_desc_max_len','规范描述长度上限',num(8000,200,10000)],['ai_ask_max_chars','访客提问字数上限',num(500,100,2000)],
   ['ai_review_focus_max_chars','评审聚焦输入上限',num(300,100,2000)],['prd_enabled','启用 PRD 生成',bool(true)],
   ['prd_max_pins_per_doc','每份 PRD 引用批注上限',num(100,1,500)],['prd_regenerate_cooldown_sec','PRD 重新生成冷却秒数',num(300,30,3600)],
   ['prd_max_docs_per_version','每版本 PRD 份数上限',num(10,1,50)],['poll_interval_ms','前端轮询间隔（毫秒）',num(20000,5000,120000)],

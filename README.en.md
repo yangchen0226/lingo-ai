@@ -25,7 +25,7 @@
 
 - **Instant HTML / ZIP Hosting & Same-URL Hot Updates**: Upload single-file HTML or multi-page/Vite/React/Vue ZIP bundles with zip-bomb and path-traversal protection, permanent `/p/:slug` links, `v1 → v2 → v3` hot updates, and one-click rollback.
 - **Interactive Panorama Canvas**: Automatically parses static HTML links and JS-rendered shell navigation into grouped requirement flows; supports smooth cursor-centered wheel/pinch zoom and **persisted card drag layouts** per version (carried over automatically on hot updates).
-- **Pinpoint Visitor Reviews, AI Triage & Living PRD**: Closed Shadow DOM visitor overlay with mobile viewport preview, pinpoint annotations, PRD drawer, and `⌘J` streaming AI Q&A. Works with any OpenAI-compatible LLM (DeepSeek / Qwen / OpenAI) and falls back to a deterministic local engine when no API key is configured.
+- **Pinpoint Visitor Reviews, AI Triage & Living PRD**: Closed Shadow DOM visitor overlay with mobile viewport preview, pinpoint annotations, PRD drawer, and `⌘J` streaming AI Q&A. `LLM_MODEL` defaults to `deepseek-v4.1-flash`. Supports OpenAI-compatible endpoints and uses deterministic local generation when no API key is configured.
 - **Native Remote MCP Server & Agent Skill (`/mcp`, `/skill.md`)**:
   - Works natively with **Claude Code**, **Cursor**, **Codex**, and any Streamable HTTP / stdio MCP client.
   - Owner PATs (`lgp_...`) list projects, inspect PRDs/pins, pull files/archives, and push new versions to the same share link.

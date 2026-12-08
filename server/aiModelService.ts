@@ -85,9 +85,9 @@ export async function pinnedModelTarget(url:URL,isLocal:boolean,signal:AbortSign
 type Row = Record<string, any>;
 const sceneMeta: Record<AiSceneKey,{name:string;description:string}> = {
   pin_analyze: {name:'批注智能诊断',description:'自动分析访客定点批注的清晰度、重复度、冲突并生成修复实现提示词'},
-  prd_generate: {name:'PRD 规范自动生成',description:'解析上传原型页面 DOM 与交互流，生成中英双语结构化 PRD 规范'},
-  qa: {name:'访客「问原型」实时问答',description:'分享外链中响应访客提问，结合当前页面结构与 PRD 实时答疑'},
-  owner_review: {name:'负责人评审智能总结',description:'产品经理工作台汇总待处理批注、高频风险与迭代优先级建议'}
+  prd_generate: {name:'PRD 规范自动生成',description:'用内置 prd-writer 技能从原型字段、交互和评审决议生成 Markdown 需求文档'},
+  qa: {name:'访客「问原型」实时问答',description:'通过项目 Wiki 检索页面、PRD 和原型证据，回答访客问题并提供引用'},
+  owner_review: {name:'负责人评审智能总结',description:'沿 Wiki 链接查阅需求、交互与评审批注，定位流程风险和验收缺口'}
 };
 
 const keyContext = (id:string) => `lingo-ai-model-key:v1:${id}`;
@@ -176,7 +176,7 @@ export async function boundScenes(session:DbSession,id:string):Promise<string[]>
 export function legacyRoute(sceneKey:AiSceneKey,defs:Awaited<ReturnType<typeof listConfigsWithMeta>>) {
   const override = (key:string) => defs.find(item=>item.key===key && item.source==='db')?.value as any;
   const route = override(`ai.route.${sceneKey}`) ?? override('ai.routes')?.[sceneKey] ?? {};
-  return {model:route.model || override('ai.llm_model_default') || CONFIG.LLM_MODEL,provider:route.provider || 'openai'};
+  return {model:route.model || override('ai.llm_model_default') || CONFIG.LLM_MODEL,provider:route.provider || 'deepseek'};
 }
 
 export async function sceneItem(row:Row) {

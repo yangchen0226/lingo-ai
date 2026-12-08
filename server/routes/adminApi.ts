@@ -83,12 +83,13 @@ async function testModelConnection(req: Req, savedModel?:Row) {
       const error = savedKey || cloud.mismatch ? '服务地址已变更，请为此地址填写模型 API Key' : '未配置模型 API Key，请先填写或保存密钥后再测试';
       return finish(0, {error}, 0);
     }
-    response = await send(apiKey,{model,max_tokens:8,temperature:0,messages:[{role:'user',content:'Reply OK'}]});
+    response = await send(apiKey,{model,max_tokens:32,temperature:0,messages:[{role:'user',content:'Reply OK'}]});
     const status = response.statusCode ?? 0;
     if (status < 200 || status >= 300) return finish(status,{error:`模型服务返回 HTTP ${status}`});
     const payload = await models.modelResponseJson(response,signal,65536);
     signal.throwIfAborted();
-    const reply = payload?.choices?.[0]?.message?.content;
+    const message = payload?.choices?.[0]?.message;
+    const reply = [message?.content,message?.reasoning_content,message?.reasoning].find(value => typeof value === 'string' && value.trim());
     if (typeof reply !== 'string' || !reply.trim()) return finish(status, {error: '模型服务未返回有效回复'});
     return finish(status, {preview: Array.from(redact(reply.trim())).slice(0, 80).join('')});
   } catch (error) {
@@ -536,6 +537,7 @@ export function createAdminRouter(): express.Router {
   async function moderatePin(db:DbSession,id:string,deleted:boolean,hidden:boolean) {
     const row=await rowBy(db,'review_pins',id);if (!deleted && row.deleted_at) fail(409,'批注已删除');
     await update(db,'review_pins',id,{is_hidden:hidden,moderation_status:deleted ? 'deleted' : hidden ? 'hidden' : 'visible',deleted_at:deleted ? Date.now() : null});
+    await db.run('DELETE FROM project_wiki_pages WHERE project_id=?',[row.project_id]);
   }
   route('post','/reports/:id/resolve','report:resolve','report:resolve',async req => (await getDb()).transaction(async session => {
     const report=await rowBy(session,'content_reports',req.params.id), decision=choice(req.body.decision,['resolve','reject','suspend_project','hide_pin','delete_pin','takedown_451','dismiss']);
