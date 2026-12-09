@@ -451,6 +451,8 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
       keyLastUsedAt: projectRow.source_pull_key_last_used_at ?? null
     },
     passcodeEnabled: projectRow.passcode_enabled,
+    shareToolbarEnabled: Boolean(projectRow.share_toolbar_enabled ?? true),
+    shareAiChatEnabled: Boolean(projectRow.share_ai_chat_enabled ?? true),
     passcode: projectRow.passcode,
     watermarkEnabled: projectRow.watermark_enabled,
     watermarkText: projectRow.watermark_text,
@@ -791,6 +793,8 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
       currentVersion: r.current_version,
       shareUrl: `${baseUrl}/p/${r.slug}`,
       passcodeEnabled: r.passcode_enabled,
+      shareToolbarEnabled: Boolean(r.share_toolbar_enabled ?? true),
+      shareAiChatEnabled: Boolean(r.share_ai_chat_enabled ?? true),
       watermarkEnabled: r.watermark_enabled,
       expiryDays: r.expiry_days,
       totalViews: r.total_views,
@@ -977,6 +981,11 @@ apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest
     }
   }
 
+  for (const field of ['shareToolbarEnabled', 'shareAiChatEnabled']) {
+    if (Object.hasOwn(req.body ?? {}, field) && typeof req.body[field] !== 'boolean') {
+      return res.status(400).json({error:'INVALID_SETTING', message:`${field} must be a boolean`});
+    }
+  }
   const passcodeEnabled =
     typeof req.body?.passcodeEnabled === 'boolean' ? req.body.passcodeEnabled : row.passcode_enabled;
 
@@ -1006,7 +1015,7 @@ apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest
 
   await db.run(
     `UPDATE projects
-     SET name = ?, slug = ?, passcode_enabled = ?, passcode = ?, watermark_enabled = ?, watermark_text = ?, expiry_days = ?, expires_at = ?, source_pull_enabled = ?, updated_at = ?
+     SET name = ?, slug = ?, passcode_enabled = ?, passcode = ?, watermark_enabled = ?, watermark_text = ?, expiry_days = ?, expires_at = ?, source_pull_enabled = ?, share_toolbar_enabled = COALESCE(?, share_toolbar_enabled), share_ai_chat_enabled = COALESCE(?, share_ai_chat_enabled), updated_at = ?
      WHERE id = ?`,
     [
       name,
@@ -1018,6 +1027,8 @@ apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest
       expiryDays,
       expiresAt,
       typeof req.body?.sourcePullEnabled === 'boolean' ? req.body.sourcePullEnabled : row.source_pull_enabled,
+      req.body?.shareToolbarEnabled ?? null,
+      req.body?.shareAiChatEnabled ?? null,
       Date.now(),
       row.id
     ]
@@ -1190,6 +1201,9 @@ apiRouter.get('/projects/:id/public-prd', async (req: AuthedRequest, res) => {
   if (!project || !hasVisitorOrOwnerAccess(req, project)) {
     return res.status(403).json({ error: 'FORBIDDEN' });
   }
+  if (project.share_toolbar_enabled === false && req.user?.id !== project.owner_id) {
+    return res.status(403).json({error:'SHARE_TOOLBAR_DISABLED', message:'分享页已关闭 PRD 与悬浮工具栏 / PRD & floating toolbar are disabled on this share link'});
+  }
   const prdRow = await db.get<any>(
     `SELECT * FROM prd_documents WHERE project_id = ?`,
     [project.id]
@@ -1207,6 +1221,9 @@ apiRouter.get('/projects/:id/public-manifest', async (req: AuthedRequest, res) =
   const db = await getDb();
   const project = await db.get<any>(`SELECT * FROM projects WHERE id=? AND status='active' AND deleted_at IS NULL`, [req.params.id]);
   if (!project || !hasVisitorOrOwnerAccess(req, project)) return res.status(403).json({ error: 'FORBIDDEN' });
+  if (project.share_toolbar_enabled === false && req.user?.id !== project.owner_id) {
+    return res.status(403).json({ error: 'SHARE_TOOLBAR_DISABLED', message: '分享页已关闭 PRD 与悬浮工具栏 / PRD & floating toolbar are disabled on this share link' });
+  }
   const version = await db.get<any>(`SELECT version_num, entry_file, panorama_json FROM project_versions WHERE project_id=? AND version_num=? AND is_purged=FALSE`, [project.id, project.current_version]);
   if (!version) return res.status(404).json({ error: 'VERSION_NOT_FOUND' });
   const panorama = ensurePanorama(version.panorama_json, version.entry_file || 'index.html');
@@ -1562,11 +1579,6 @@ async function reviewResponse(req:AuthedRequest,res:Response,project:any,questio
 
 // External visitors ask the review question box about prototype & PRD logic.
 apiRouter.post('/projects/:id/ai/ask', async (req: AuthedRequest, res) => {
-  const question = typeof req.body?.question === 'string' ? clipChars(req.body.question.trim(),500) : '';
-  if (!question) {
-    return res.status(400).json({ error: 'EMPTY_QUESTION' });
-  }
-
   const db = await getDb();
   const project = await db.get<any>(`SELECT * FROM projects WHERE id = ? AND status = 'active'`, [
     req.params.id
@@ -1575,6 +1587,11 @@ apiRouter.post('/projects/:id/ai/ask', async (req: AuthedRequest, res) => {
     return res.status(403).json({ error: 'FORBIDDEN' });
   }
 
+  if (project.share_ai_chat_enabled === false && req.user?.id !== project.owner_id) {
+    return res.status(403).json({error:'SHARE_AI_DISABLED', message:'分享页已关闭「问原型」对话入口 / Ask AI dialog is disabled on this share link'});
+  }
+  const question = typeof req.body?.question === 'string' ? clipChars(req.body.question.trim(),500) : '';
+  if (!question) return res.status(400).json({ error: 'EMPTY_QUESTION' });
   const budget = consume(
     `aiask:ip:${req.ip || 'unknown'}:${project.id}`,
     AI_ASK_WINDOW_MS,

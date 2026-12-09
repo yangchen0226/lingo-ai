@@ -298,6 +298,8 @@ export function ProjectTree({
         shareUrl: activeProject.shareUrl,
         passcodeEnabled: activeProject.passcodeEnabled,
         watermarkEnabled: activeProject.watermarkEnabled,
+        shareToolbarEnabled: activeProject.shareToolbarEnabled,
+        shareAiChatEnabled: activeProject.shareAiChatEnabled,
         expiryDays: activeProject.expiryDays,
         totalViews: activeProject.totalViews,
         unreadPins: activeProject.unreadPins,

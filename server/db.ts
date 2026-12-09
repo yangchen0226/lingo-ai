@@ -278,6 +278,7 @@ const COLUMN_MIGRATIONS: Array<{ table: string; column: string; sqlType: string 
     sms_codes: ['provider TEXT','delivery_status TEXT','purpose TEXT','provider_msg_id TEXT','cost_micro_cny BIGINT','consumed_at BIGINT'],
     upload_stagings: ['uploader_ip_masked TEXT','expires_at BIGINT','bytes_received BIGINT','scan_status TEXT','content_sha256 TEXT'],
     projects: ['suspend_reason TEXT','risk_level INTEGER DEFAULT 0','hide_brand_badge BOOLEAN NOT NULL DEFAULT FALSE','custom_domain TEXT','total_storage_bytes BIGINT DEFAULT 0','last_visit_at BIGINT','deleted_at BIGINT',
+      'share_toolbar_enabled BOOLEAN NOT NULL DEFAULT TRUE','share_ai_chat_enabled BOOLEAN NOT NULL DEFAULT TRUE',
       'source_pull_enabled BOOLEAN NOT NULL DEFAULT TRUE','source_pull_key_hash VARCHAR(64)','source_pull_key_prefix VARCHAR(16)',
       'source_pull_key_created_at BIGINT','source_pull_key_last_used_at BIGINT'],
     project_versions: ['archive_sha256 TEXT','is_purged BOOLEAN NOT NULL DEFAULT FALSE','scan_status TEXT','scan_detail TEXT','size_bytes BIGINT'],
@@ -291,6 +292,7 @@ const COLUMN_MIGRATIONS: Array<{ table: string; column: string; sqlType: string 
 ];
 
 const BOOL_COLS = new Set(['is_verified', 'used', 'passcode_enabled', 'watermark_enabled', 'totp_enabled', 'is_secret',
+  'share_toolbar_enabled','share_ai_chat_enabled',
   'custom_slug_allowed','custom_domain_allowed','brand_badge_forced','hide_badge_allowed','is_active','hide_brand_badge',
   'is_purged','is_hidden','is_bot','stepup_verified','success','pending_apply','is_local','is_default','enabled','source_pull_enabled']);
 const NUM_COLS = new Set([

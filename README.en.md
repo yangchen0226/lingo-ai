@@ -29,6 +29,7 @@
 - **Native Remote MCP Server & Agent Skill (`/mcp`, `/skill.md`)**:
   - Works natively with **Claude Code**, **Cursor**, **Codex**, and any Streamable HTTP / stdio MCP client.
   - Owner PATs (`lgp_...`) list projects, inspect PRDs/pins, pull files/archives, and push new versions to the same share link.
+  - `lingo_update_project_settings` changes the visitor toolbar (`shareToolbarEnabled`), Ask AI (`shareAiChatEnabled`), watermark, passcode, or expiry without republishing. Both visibility flags default to true; disable both to leave just the corner badge.
   - **Zero-Signup Visitor-Link Source Pull (`lgs_...`)**: Generate an independent 288-bit per-project source access code (SHA-256 hashed, shown once, decoupled from the viewing passcode) so external collaborators or coding agents can pull **current-version source files and page structure only** (zero PRD, pins, history, or write exposure).
 - **Cookieless Isolated Preview Origin & Enterprise Security**:
   - Public prototypes serve from a dedicated `PREVIEW_ORIGIN` with versioned `/s/:slug/__v{n}/` immutable asset caching and hover prefetching, while passcode-protected prototypes and admin safe previews remain isolated in opaque sandboxes with same-site CSRF and subresource protection.

@@ -27,7 +27,8 @@ export type IconName =
   | 'sparkles'
   | 'qr'
   | 'history'
-  | 'plug';
+  | 'plug'
+  | 'panelTop';
 
 const PATHS: Record<IconName, React.ReactNode> = {
   upload: (
@@ -190,6 +191,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M6 8h12" />
       <path d="M7 8v3a5 5 0 0 0 10 0V8" />
       <path d="M12 16v5" />
+    </>
+  ),
+  panelTop: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M3.5 9.5h17" />
     </>
   )
 };

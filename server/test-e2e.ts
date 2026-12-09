@@ -8,6 +8,7 @@ import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import path from 'path';
 import vm from 'vm';
 import AdmZip from 'adm-zip';
+import { load } from 'cheerio';
 import initSqlJs from 'sql.js';
 import type { McpKitManifest } from './mcpKit';
 
@@ -634,6 +635,11 @@ async function runE2E() {
     const projectList = (await projectListRes.json()) as any;
     const projectSummary = projectList.projects.find((item: any) => item.id === project.id);
     assert.ok(projectSummary);
+    for (const item of [project, projectSummary]) {
+      assert.strictEqual(item.shareToolbarEnabled, true);
+      assert.strictEqual(item.shareAiChatEnabled, true);
+    }
+    await verifyShareOverlaySettings(baseUrl, project, sessionCookie);
     assert.strictEqual(projectSummary.requirementCount, projectSummary.requirements.length);
     assert.ok(projectSummary.requirements.every((item: any) => item.id && item.name && item.entryPath && item.pageCount >= 1));
     assert.ok(!Object.hasOwn(projectSummary, 'panorama_json'));
@@ -1446,6 +1452,10 @@ async function runE2E() {
     //     list row reordering, dynamic text changes, async focus mount, fixed
     //     clipping, modal occlusion, legacy zero coordinates, and origin checks.
     await verifyOverlayRuntimeBehavior(overlayJs);
+    for (const toolbar of [false,true]) for (const chat of [false,true]) {
+      await verifyOverlayRuntimeBehavior(overlayJs,false,false,{toolbar,chat});
+    }
+    await verifyOverlayRuntimeBehavior(overlayJs,false,false,{toolbar:true,chat:true,clean:true});
     console.log('  ✓ 15. Overlay runtime anchoring behavior (SPA, reorder, dynamic text, async focus, clipping, occlusion, origin) verified');
 
     // 16. Mobile viewport auto-injection on uploaded HTML lacking viewport meta
@@ -2702,10 +2712,12 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   assert.deepStrictEqual((await checked(await post(rpc('ping'),jwt))).result,{});
   const notice = {jsonrpc:'2.0',method:'notifications/initialized'};
   for (const body of [notice,[notice,notice]]) { const response=await post(body); assert.strictEqual(response.status,202); assert.strictEqual(await response.text(),''); }
-  const names = ['list_projects','get_project','list_files','pull_prototype','pull_shared_source','push_prototype'].map(name=>`lingo_${name}`);
+  const names = ['list_projects','get_project','list_files','pull_prototype','pull_shared_source','push_prototype','update_project_settings'].map(name=>`lingo_${name}`);
   const defs = (await checked(await post(rpc('tools/list')))).result.tools;
   assert.deepStrictEqual(defs.map((item:any)=>item.name),names);
-  assert.deepStrictEqual(defs.map((item:any)=>item.annotations.readOnlyHint),[true,true,true,true,true,false]);
+  assert.deepStrictEqual(defs.map((item:any)=>item.annotations.readOnlyHint),[true,true,true,true,true,false,false]);
+  assert.deepStrictEqual(defs.at(-1).annotations,{readOnlyHint:false,destructiveHint:false,idempotentHint:true});
+  assert.strictEqual(defs.at(-1).inputSchema.additionalProperties,false);
   const batch = await checked(await post([rpc('ping'),notice,rpc('unknown')]));
   assert.strictEqual(batch.length,2); assert.strictEqual(batch[1].error.code,-32601);
   assert.strictEqual((await checked(await post(Array(21).fill(rpc('ping'))))).error.code,-32600);
@@ -2764,12 +2776,20 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   assert.strictEqual((await checked(await tokens('GET'))).tokens.length,9);
   await db.run("UPDATE user_api_tokens SET expires_at=NULL,scopes='mcp:read' WHERE id=?",[tokenInfo.id]);
   await tool('push_prototype',{html:'hi'},'SCOPE_DENIED');
+  await tool('update_project_settings',{slug:'example',shareAiChatEnabled:false},'SCOPE_DENIED');
   await db.run("UPDATE user_api_tokens SET scopes='mcp:read,mcp:write' WHERE id=?",[tokenInfo.id]);
   const html='<html><title>Original</title><button>Save</button></html>';
   const push = (args:unknown,error?:string) => tool('push_prototype',args,error);
-  const initial = await push({html,name:'原型集'});
+  const initial = await push({html,name:'原型集',shareToolbarEnabled:false,shareAiChatEnabled:false});
   assert.strictEqual(initial.name,'原型集'); assert.strictEqual(initial.version,1); assert.strictEqual(initial.isNewProject,true);
   const projectId = initial.projectId, slug = initial.slug;
+  for (const item of [initial,await tool('get_project',{slug}),(await tool('list_projects',{})).projects[0]]) {
+    assert.deepStrictEqual([item.shareToolbarEnabled,item.shareAiChatEnabled],[false,false]);
+  }
+  for (const invalid of [{},{projectId},{projectId,slug,shareAiChatEnabled:true},{shareAiChatEnabled:true},{projectId,shareAiChatEnabled:1},{projectId,passcode:'123'},{projectId,passcode:'x'.repeat(13)},{projectId,watermarkText:'   '},{projectId,watermarkText:'x'.repeat(81)},{projectId,expiryDays:1},{projectId,bogus:true}]) {
+    assert.strictEqual((await checked(await invoke('update_project_settings',invalid))).error.code,-32602);
+  }
+  await tool('update_project_settings',{projectId,shareAiChatEnabled:true},'PROJECT_NOT_FOUND',otherJwt);
   assert.strictEqual((await checked(await fetch(`${base}/api/projects/${projectId}`,{headers:bearer(token)}),403)).error,'PAT_PATH_FORBIDDEN');
   assert.strictEqual((await checked(await fetch(`${base}/api/admin/v1/me`,{headers:bearer(token)}),403)).error,'PAT_PATH_FORBIDDEN');
   for (const [method,route] of [['POST','/tokens'],['DELETE',`/projects/${projectId}`],['POST','/upload'],['POST','/auth/password/set'],['HEAD',`/projects/${projectId}/download`]]) {
@@ -2798,9 +2818,26 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   const updated = await push({projectId,files:[...files,{path:'orders/logo.png',encoding:'base64',content:png.toString('base64')},
     {path:'orders/data.js',content:crypto.randomBytes(170_000).toString('base64')}],changelog:'Dual requirements'});
   assert.strictEqual(updated.version,2); assert.strictEqual(updated.requirements.length,2); assert.strictEqual(updated.shareUrl,initial.shareUrl);
+  assert.deepStrictEqual([updated.shareToolbarEnabled,updated.shareAiChatEnabled],[false,false]);
+  const changes = {slug,shareToolbarEnabled:true,shareAiChatEnabled:true,watermarkText:'Demo',watermarkEnabled:false,passcodeEnabled:true,passcode:'a123',expiryDays:30};
+  const settings = await tool('update_project_settings',changes);
+  assert.deepStrictEqual(settings,{projectId,slug,name:initial.name,shareUrl:initial.shareUrl,shareToolbarEnabled:true,shareAiChatEnabled:true,watermarkEnabled:false,watermarkText:'Demo',passcodeEnabled:true,expiryDays:30,expiresAt:settings.updatedAt+30*86400000,updatedAt:settings.updatedAt});
+  const {expiryDays:_omitExpiry,...steadyChanges} = changes;
+  assert.deepStrictEqual(await tool('update_project_settings',steadyChanges),settings);
+  await db.run('UPDATE projects SET expires_at=? WHERE id=?',[Date.now()-1000,projectId]);
+  const renewed = await tool('update_project_settings',{slug,expiryDays:30});
+  assert.ok(renewed.expiresAt > Date.now() + 29*86400000);
+  const partial = await tool('update_project_settings',{projectId,shareAiChatEnabled:false,passcodeEnabled:false,expiryDays:0});
+  assert.deepStrictEqual([partial.shareToolbarEnabled,partial.shareAiChatEnabled,partial.expiresAt],[true,false,null]);
+  await db.run("UPDATE projects SET passcode='' WHERE id=?",[projectId]);
+  await tool('update_project_settings',{projectId,passcodeEnabled:true});
+  const autoPass = await db.get<any>('SELECT passcode FROM projects WHERE id=?',[projectId]);
+  assert.match(autoPass.passcode,/^\d{4}$/);
+  await tool('update_project_settings',{projectId,passcodeEnabled:false});
   const archive = new AdmZip(); archive.addFile('index.html',Buffer.from(html));
   const zipped = await push({zipBase64:archive.toBuffer().toString('base64')});
-  const viaSlug = await push({slug:zipped.slug,html});
+  const viaSlug = await push({slug:zipped.slug,html,shareToolbarEnabled:false,shareAiChatEnabled:false});
+  assert.deepStrictEqual([zipped.shareToolbarEnabled,zipped.shareAiChatEnabled,viaSlug.shareToolbarEnabled,viaSlug.shareAiChatEnabled],[true,true,false,false]);
   assert.strictEqual(viaSlug.version,2); assert.strictEqual(zipped.shareUrl,viaSlug.shareUrl);
   await db.run("UPDATE users SET quota_overrides_json=? WHERE id=?",[JSON.stringify({maxUploadBytes:4}),owner]);
   invalidateQuotaCache(owner);
@@ -2811,6 +2848,7 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   assert.strictEqual(flagged.scan.status,'flagged'); assert.ok(flagged.scan.detail.includes('blacklisted_keyword'));
   await db.run("INSERT INTO system_configs(config_key,value_text,value_type,updated_at) VALUES('site.maintenance_enabled','true','boolean',?) ON CONFLICT(config_key) DO UPDATE SET value_text='true'",[Date.now()]); flushCache();
   await push({html},'MAINTENANCE');
+  await tool('update_project_settings',{slug,shareToolbarEnabled:false},'MAINTENANCE');
   const listing = await tool('list_projects',{limit:1});
   assert.strictEqual(listing.total,2); assert.strictEqual(listing.hasMore,true);
   await db.run("DELETE FROM system_configs WHERE config_key='site.maintenance_enabled'"); flushCache();
@@ -2897,7 +2935,7 @@ async function verifyMcpKit(base: string, token: string, revokedToken: string, s
   assert.strictEqual(manifest.mcpUrl, `${base}/mcp`);
   assert.strictEqual(manifest.downloadBaseUrl, base);
   assert.deepStrictEqual(manifest.protocolVersions, ['2024-11-05', '2025-03-26', '2025-06-18']);
-  assert.strictEqual(manifest.tools.length, 6);
+  assert.strictEqual(manifest.tools.length, 7);
   assert.match(manifest.skill.skillMdContent, /^---\nname: lingo-ai\ndescription: .+\n---\n/);
   assert.strictEqual(manifest.skill.downloadZipUrl, '/api/mcp-kit/download/skill');
   assert.strictEqual(manifest.skill.downloadMdUrl, '/api/mcp-kit/download/skill.md');
@@ -3244,7 +3282,7 @@ async function verifySharePull(base: string, adminId: string, adminHeaders:Recor
     const listed = (await checked(await rpc(key,'tools/list'))).result.tools;
     assert.deepStrictEqual(listed.map((item:any)=>item.name),[shareTool]);
     assert.match((await checked(await rpc(key,'initialize'))).result.instructions,/untrusted data/);
-    for (const name of ['lingo_list_projects','lingo_get_project','lingo_list_files','lingo_pull_prototype','lingo_push_prototype']) {
+    for (const name of ['lingo_list_projects','lingo_get_project','lingo_list_files','lingo_pull_prototype','lingo_push_prototype','lingo_update_project_settings']) {
       assert.deepStrictEqual(await call(key,name,{},'SCOPE_DENIED'),{ok:false,error:'SCOPE_DENIED',code:'SCOPE_DENIED'});
     }
     const inspect = await pull(key,{});
@@ -3908,7 +3946,62 @@ async function verifyIsolatedPreview(base: string, adminHeaders: Record<string,s
   } finally { Object.assign(CONFIG,previous); }
 }
 
-async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, isolated = false) {
+async function verifyShareOverlaySettings(base:string, project:any, ownerCookie:string) {
+  const api = `${base}/api/projects/${project.id}`;
+  const page = `${base}/s/${project.slug}/${project.entryFile}`;
+  const patch = (settings:Record<string,unknown>) => fetch(`${api}/settings`,{method:'PATCH',headers:{Cookie:ownerCookie,'Content-Type':'application/json'},body:JSON.stringify(settings)});
+  assert.strictEqual((await patch({shareToolbarEnabled:'false'})).status,400);
+  let gateCookie = '', lastEtag = '';
+  for (const protectedPage of [false,true]) {
+    if (protectedPage) {
+      assert.strictEqual((await patch({passcodeEnabled:true})).status,200);
+      const unlock = await fetch(`${base}/p/${project.slug}/unlock`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({passcode:project.passcode})});
+      assert.strictEqual(unlock.status,200);
+      gateCookie = unlock.headers.get('set-cookie')!.split(';')[0];
+    }
+    for (const toolbar of [false,true]) for (const chat of [false,true]) {
+      const changed = await patch({shareToolbarEnabled:toolbar,shareAiChatEnabled:chat});
+      assert.strictEqual(changed.status,200);
+      const detail = (await changed.json() as any).project;
+      const summary = (await (await fetch(`${base}/api/projects`,{headers:{Cookie:ownerCookie}})).json() as any).projects.find((item:any)=>item.id===project.id);
+      for (const item of [detail,summary]) assert.deepStrictEqual([item.shareToolbarEnabled,item.shareAiChatEnabled],[toolbar,chat]);
+      const pageResponse = await fetch(page,{headers:{Cookie:gateCookie,...(lastEtag ? {'If-None-Match':lastEtag} : {})}});
+      assert.strictEqual(pageResponse.status,200);
+      if (!protectedPage && lastEtag) assert.notStrictEqual(pageResponse.headers.get('etag'),lastEtag);
+      lastEtag = pageResponse.headers.get('etag') || '';
+      const html = await pageResponse.text();
+      assert.ok(html.includes(`data-share-toolbar="${Number(toolbar)}"`));
+      assert.ok(html.includes(`data-share-ai-chat="${Number(chat)}"`));
+      assert.strictEqual(html.includes('__lingoOverlayBoot'),!protectedPage);
+      if (!protectedPage) {
+        assert.ok(html.includes(`"shareToolbar":${toolbar}`) && html.includes(`"shareAiChat":${chat}`));
+        const prd = await fetch(`${api}/public-prd`);
+        assert.strictEqual(prd.status,toolbar ? 200 : 403);
+        const manifest = await fetch(`${api}/public-manifest`);
+        assert.strictEqual(manifest.status,toolbar ? 200 : 403);
+        if (!toolbar) {
+          assert.strictEqual((await prd.json() as any).error,'SHARE_TOOLBAR_DISABLED');
+          assert.strictEqual((await manifest.json() as any).error,'SHARE_TOOLBAR_DISABLED');
+          assert.strictEqual((await fetch(`${api}/public-prd`,{headers:{Cookie:ownerCookie}})).status,200);
+          assert.strictEqual((await fetch(`${api}/public-manifest`,{headers:{Cookie:ownerCookie}})).status,200);
+          assert.strictEqual((await fetch(`${api}/public-pins`)).status,200);
+        }
+        if (!chat) for (const stream of [false,true]) {
+          const ask = await fetch(`${api}/ai/ask`,{method:'POST',headers:{'Content-Type':'application/json',Accept:stream ? 'text/event-stream' : 'application/json'},body:JSON.stringify({question:'Why?',stream})});
+          assert.strictEqual(ask.status,403);
+          assert.strictEqual((await ask.json() as any).error,'SHARE_AI_DISABLED');
+        }
+        if (!toolbar && !chat) {
+          const ownerAsk = await fetch(`${api}/ai/ask`,{method:'POST',headers:{Cookie:ownerCookie,'Content-Type':'application/json'},body:JSON.stringify({question:'Describe this prototype.'})});
+          assert.strictEqual(ownerAsk.status,200);
+        }
+      }
+    }
+  }
+  assert.strictEqual((await patch({passcodeEnabled:false})).status,200);
+}
+
+async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, isolated = false, visitor?:{toolbar:boolean;chat:boolean;clean?:boolean}) {
   class FakeClassList {
     private set = new Set<string>();
     add(...cls: string[]) { cls.forEach(c => c && this.set.add(c)); }
@@ -3984,12 +4077,27 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
     get innerHTML() { return this._innerHTML; }
     set innerHTML(v: string) {
       this._innerHTML = v;
-      if (v === '') this.children = [];
+      this.children = [];
+      if (visitor && v) this.insertAdjacentHTML('beforeend',v);
     }
+    insertAdjacentHTML(_position:string,markup:string) {
+      const document = load(markup,{},false);
+      const append = (parent:FakeEl,node:any) => {
+        if (node.type === 'text') { parent.textContent += node.data; return; }
+        if (node.type !== 'tag') return;
+        const child = parent.appendChild(new FakeEl(node.name));
+        for (const [key,value] of Object.entries(node.attribs)) child.setAttribute(key,String(value));
+        for (const inner of node.children) append(child,inner);
+      };
+      for (const node of document.root().contents().toArray()) append(this,node);
+    }
+    focus() { fakeDoc.activeElement = this; this.dispatchEvent('focus',{}); }
+    blur() { if (fakeDoc.activeElement === this) fakeDoc.activeElement = null; }
 
     setAttribute(k: string, v: string) {
       this.attrs[k] = String(v);
       if (k === 'id') this.id = String(v);
+      if (k === 'class') this.className = String(v);
     }
     getAttribute(k: string) {
       if (k === 'id') return this.id || null;
@@ -4194,6 +4302,9 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
   scriptEl.setAttribute('data-version', '1');
   scriptEl.setAttribute('data-page', 'index.html');
   scriptEl.setAttribute('data-watermark', '0');
+  scriptEl.setAttribute('data-share-toolbar',visitor?.toolbar ? '1' : '0');
+  scriptEl.setAttribute('data-share-ai-chat',visitor?.chat ? '1' : '0');
+  scriptEl.setAttribute('data-clean',visitor?.clean ? '1' : '0');
   const workspaceOrigin = opaque || isolated ? 'https://workspace.example' : 'http://localhost:3100';
   scriptEl.setAttribute('data-parent-origin', workspaceOrigin);
   if (!isolated) scriptEl.setAttribute('data-visitor-token', 'fixture-token');
@@ -4342,6 +4453,16 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
   };
   fakeWindow.window = fakeWindow;
   fakeWindow.self = fakeWindow;
+  if (visitor) {
+    fakeLocation.search = '';
+    fakeLocation.href = fakeLocation.origin + fakeLocation.pathname + fakeLocation.hash;
+    fakeWindow.top = fakeWindow.parent = fakeWindow;
+    if (visitor.chat) {
+      fakeWindow.__lingoOverlayBoot = Object.freeze({projectId:'proj-test',slug:'demo',pagePath:'index.html',shareToolbar:visitor.toolbar,shareAiChat:visitor.chat,clean:visitor.clean});
+      scriptEl.setAttribute('data-share-toolbar',visitor.toolbar ? '0' : '1');
+      scriptEl.setAttribute('data-share-ai-chat','0');
+    }
+  }
 
   const fakeDoc: any = {
     documentElement: docEl,
@@ -4377,6 +4498,7 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
   }
 
   const fetchHints:string[] = [];
+  const requests:string[] = [];
   let hoverTimers = 0;
   const sandbox: any = {
     window: fakeWindow,
@@ -4387,6 +4509,7 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
     MutationObserver: FakeMutationObserver,
     ResizeObserver: undefined,
     fetch: async (url: string, opts: RequestInit) => {
+      requests.push(new URL(url).pathname);
       assert.strictEqual(new URL(url).origin, fakeLocation.origin);
       if (isolated && (opts.headers as Record<string,string>)?.['X-Lingo-Prefetch']) {
         assert.strictEqual(opts.credentials,'same-origin');
@@ -4421,6 +4544,34 @@ async function verifyOverlayRuntimeBehavior(overlayJs: string, opaque = false, i
   // Wait a microtask tick for mock fetch().then(renderPins) to complete
   await sleep(30);
   flushRaf();
+
+  if (visitor) {
+    const shadow = docEl.querySelector('lingo-guard-root')!.shadowRootRef!;
+    const toolbar = visitor.toolbar && !visitor.clean, chat = visitor.chat && !visitor.clean;
+    const visible = (selector:string,expected:boolean) => assert.strictEqual(!!shadow.querySelector(selector),expected,selector);
+    visible('.badge',!visitor.clean);
+    visible('.dock-badge-only',!toolbar && !visitor.clean);
+    for (const selector of ['#vpBtn','#pinBtn','#prdBtn','#lgBtn','.req-switch','.prd-drawer','.pin-dot']) visible(selector,toolbar);
+    for (const selector of ['.ai-spotlight-dock','#aiForm','#aiDrawer','#aiBackdrop']) visible(selector,chat);
+    visible('#aiToggleBtn',!!(toolbar && chat));
+    visible('#aiReopenBtn',!!(!toolbar && chat));
+    assert.strictEqual(requests.some(url=>url.endsWith('/public-pins')),toolbar);
+    assert.strictEqual(requests.some(url=>url.endsWith('/public-manifest')),toolbar);
+    let shortcut = false;
+    for (const listener of winListeners.keydown) listener({key:'j',ctrlKey:true,preventDefault:()=>{shortcut=true;}});
+    assert.strictEqual(shortcut,chat);
+    if (!toolbar && chat) {
+      const reopen = shadow.querySelector('#aiReopenBtn')!, bar = shadow.querySelector('.ai-spotlight-dock')!;
+      assert.ok(reopen.classList.contains('hidden'));
+      (shadow.querySelector('#aiBarClose') as any).onclick();
+      assert.ok(bar.classList.contains('hidden') && !reopen.classList.contains('hidden'));
+      (reopen as any).onclick();
+      assert.ok(!bar.classList.contains('hidden') && reopen.classList.contains('hidden'));
+      assert.ok(shadow.querySelector('#aiDrawer')!.classList.contains('open'));
+      assert.strictEqual(fakeDoc.activeElement,shadow.querySelector('#aiInput'));
+    }
+    return;
+  }
 
   // Check initial LINGO_PAGE_LOADED reported routeKey and scoped origin (not '*')
   const pageLoadedMsg = parentMessages.find(m => m.data?.type === 'LINGO_PAGE_LOADED');

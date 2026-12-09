@@ -53,8 +53,9 @@
 
 ### 4. 原生远程 MCP Server & Agent Skill（`Claude Code` / `Cursor` / `Codex`）
 - **开箱即用**：内置 Streamable HTTP MCP 端点 `/mcp`、一键可读的 `/skill.md` 和零依赖 stdio 桥接包 `lingo-mcp-bridge.mjs`。
-- **6 个核心 MCP 工具**：
+- **7 个核心 MCP 工具**：
   - `lingo_list_projects` / `lingo_get_project` / `lingo_list_files` / `lingo_pull_prototype` / `lingo_push_prototype`（个人 PAT `lgp_...`，读写自有项目、同链发布、读取 PRD 与批注）
+  - `lingo_update_project_settings`：无需重新发布，即可分别开关访客悬浮工具栏（`shareToolbarEnabled`）和底部问答（`shareAiChatEnabled`），或调整水印、密码和有效期。
   - **`lingo_pull_shared_source`**（访客链接独立鉴权拉取源码）
 - **独立 `lgs_` 源码鉴权码（免注册拉取）**：
   - 项目独立生成 288-bit `lgs_...` 源码鉴权码（数据库仅存 SHA-256 哈希，明文仅展示一次，与 4 位访问口令完全解耦，随时开关/重置/撤销）。

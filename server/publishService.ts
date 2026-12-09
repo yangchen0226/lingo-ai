@@ -15,6 +15,8 @@ export interface PublishInput {
   buffer: Buffer;
   originalFilename: string;
   targetProjectId?: string;
+  shareToolbarEnabled?: boolean;
+  shareAiChatEnabled?: boolean;
   changelog?: string;
   preferredName?: string;
 }
@@ -131,8 +133,8 @@ async function prepareStagingClaim(
   await session.run(
     `INSERT INTO projects (
       id, owner_id, slug, name, current_version, passcode_enabled, passcode,
-      watermark_enabled, watermark_text, expiry_days, expires_at, status, total_views, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`,
+      watermark_enabled, watermark_text, expiry_days, expires_at, status, total_views, created_at, updated_at, share_toolbar_enabled, share_ai_chat_enabled
+    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)`,
     [
       projectId,
       user.id,
@@ -145,7 +147,9 @@ async function prepareStagingClaim(
       expiryDays,
       expiresAt,
       now,
-      now
+      now,
+      metadataSource?.shareToolbarEnabled !== false,
+      metadataSource?.shareAiChatEnabled !== false
     ]
   );
 
@@ -216,7 +220,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
         info.entryFile,
         info.fileCount,
         info.totalBytes,
-        JSON.stringify({panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore}),
+        JSON.stringify({panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore,shareToolbarEnabled:input.shareToolbarEnabled,shareAiChatEnabled:input.shareAiChatEnabled}),
         JSON.stringify(info.domDigest),
         now + CONFIG.STAGING_TTL_MS,
         now,buffer.length,info.archiveSha256,info.scanStatus
@@ -305,9 +309,11 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
     );
 
     await saveScan(session,existing.id,nextVer,info.archiveSha256,info.scanStatus,info.scanDetail,info.riskScore);
-    await session.run(`UPDATE projects SET current_version = ?, updated_at = ? WHERE id = ?`, [
+    await session.run(`UPDATE projects SET current_version = ?, updated_at = ?, share_toolbar_enabled = COALESCE(?, share_toolbar_enabled), share_ai_chat_enabled = COALESCE(?, share_ai_chat_enabled) WHERE id = ?`, [
       nextVer,
       now,
+      typeof input.shareToolbarEnabled === 'boolean' ? input.shareToolbarEnabled : null,
+      typeof input.shareAiChatEnabled === 'boolean' ? input.shareAiChatEnabled : null,
       existing.id
     ]);
     });

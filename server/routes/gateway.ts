@@ -822,6 +822,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
 
   var params = new URLSearchParams(window.location.search);
   var isClean = boot ? Boolean(boot.clean) : (scriptEl && scriptEl.getAttribute('data-clean') === '1');
+  var shareToolbar = boot ? boot.shareToolbar !== false : (!scriptEl || scriptEl.getAttribute('data-share-toolbar') !== '0');
+  var shareAiChat = boot ? boot.shareAiChat !== false : (!scriptEl || scriptEl.getAttribute('data-share-ai-chat') !== '0');
   var forcedBrand = boot ? Boolean(boot.forcedBrand) : (scriptEl && scriptEl.getAttribute('data-forced-brand') === '1');
   var guardIntervalMs = Number((boot && boot.guardInterval) || (scriptEl && scriptEl.getAttribute('data-guard-interval'))) || 1000;
   var visitId = params.get('vid') || '';
@@ -874,6 +876,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
   // Preserve embed bridge even after in-iframe relative link navigation that omits ?embed=1
   var isEmbed = params.get('embed') === '1' || (!isTopFrame && !parentHasOverlay && Boolean(parentTarget));
+  var showPins = !isTopFrame || (!isClean && shareToolbar);
 
   // Heartbeat duration reporter for real external visits
   if (visitId) {
@@ -895,7 +898,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;display:block;';
   var shadow = host.attachShadow({ mode: 'closed' });
 
-  var lang = 'zh';
+  var lang = !shareToolbar && /^en/i.test((window.navigator || {}).language || '') ? 'en' : 'zh';
   var reqManifest = null;
   var reqSwitch = null;
   var reqMenu = null;
@@ -986,6 +989,11 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     '.ai-spotlight-dock { position:fixed; bottom:calc(20px + env(safe-area-inset-bottom) + var(--lg-kb-offset, 0px)); left:0; right:0; margin:0 auto; width:min(620px, calc(100vw - 32px)); z-index:6; pointer-events:none; font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text","PingFang SC","Hiragino Sans GB",sans-serif; transition:opacity .22s ease, transform .24s cubic-bezier(0.22,1,0.36,1); }',
     '.ai-spotlight-dock.hidden { opacity:0; visibility:hidden; pointer-events:none; transform:translateY(14px); }',
     '.ai-spotlight-dock.hidden, .ai-spotlight-dock.hidden * { pointer-events:none !important; }',
+    '.dock.dock-badge-only { left:auto; padding:0; overflow:visible; transition:transform .18s; }',
+    '.dock-badge-only:hover { transform:translateY(-2px); }',
+    '.dock-badge-only .badge { padding:7px 11px; margin:0; border:0; border-radius:inherit; }',
+    '.ai-reopen-pill { position:fixed; left:50%; transform:translateX(-50%); bottom:calc(12px + env(safe-area-inset-bottom)); z-index:6; pointer-events:auto; color:#334155; background:rgba(255,255,255,.94); border:1px solid #dbe4df; border-radius:999px; box-shadow:0 3px 12px #0f172a12; padding:7px 16px; cursor:pointer; font:600 12px system-ui,sans-serif; white-space:nowrap; touch-action:manipulation; }',
+    '.ai-reopen-pill.hidden { display:none; }',
     '.ai-spotlight-dock svg { pointer-events:none; }',
     '.ai-drawer { display:none; margin-bottom:10px; border-radius:22px; background:rgba(255,255,255,0.88); backdrop-filter:blur(28px) saturate(180%); -webkit-backdrop-filter:blur(28px) saturate(180%); border:1px solid rgba(255,255,255,0.74); box-shadow:0 22px 54px -14px rgba(15,23,42,0.14), inset 0 1px 0 rgba(255,255,255,0.78); max-height:min(46vh, 380px); max-height:min(46dvh, 380px); overflow:hidden; flex-direction:column; animation:lgOvFadeUp .24s cubic-bezier(0.22,1,0.36,1); }',
     '.ai-drawer.open { display:flex; }',
@@ -1008,6 +1016,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     '.ai-cites { display:flex; flex-wrap:wrap; gap:6px; margin-top:2px; }',
     '.ai-cite { height:25px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 11px; border-radius:99px; border:1px solid rgba(255,255,255,0.78); background:rgba(255,255,255,0.56); color:#334155; font-size:11px; font-weight:550; cursor:pointer; transition:all .18s; }',
     '.ai-cite:hover { background:rgba(255,255,255,0.9); border-color:rgba(16,185,129,0.4); color:#059669; }',
+    '.ai-cite-static { display:inline-flex; align-items:center; cursor:default; }',
+    '.ai-cite-static:hover { background:rgba(255,255,255,0.56); border-color:rgba(255,255,255,0.78); color:#334155; }',
     '.ai-chips { display:flex; flex-wrap:wrap; gap:6px; }',
     '.ai-chip { height:auto; min-height:32px; padding:6px 12px; text-align:left; line-height:1.4; border-radius:16px; border:1px solid rgba(255,255,255,0.76); background:rgba(255,255,255,0.54); color:#1E293B; font-size:12px; font-weight:500; cursor:pointer; transition:all .18s; }',
     '.ai-chip:hover { background:rgba(255,255,255,0.92); border-color:rgba(15,23,42,0.16); color:#0F172A; }',
@@ -1042,6 +1052,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     '  .ai-kbd { display:none; }',
     '  .ai-send { padding:0 13px; }',
     '  .prd-close, .ai-close, .ai-bar-close, .pin-sheet-close { width:34px; height:34px; }',
+    '  .ai-reopen-pill { min-height:36px; padding:8px 18px; }',
     '}',
     '@media (max-width: 640px) { .has-req-switch.ov-toast { top:calc(100px + env(safe-area-inset-top)); } .has-req-switch.composer { top:calc(106px + env(safe-area-inset-top)) !important; transform:none; } .has-req-switch.prd-drawer { top:calc(106px + env(safe-area-inset-top)); } }',
     '@media (min-width:641px) and (max-width:960px) { .req-switch.visible { max-width:calc(100vw - 420px); overflow-x:auto; scrollbar-width:none; } .req-switch.visible::-webkit-scrollbar { display:none; } }',
@@ -1800,6 +1811,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   function renderPins() {
+    if (!showPins) return;
     var prevActivePinId = activePinId;
     pinLayer.innerHTML = '';
     pinEntries = [];
@@ -1849,7 +1861,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   function loadPins() {
-    if (!projectId) return;
+    if (!projectId || !showPins) return;
     visitorFetch('/api/projects/' + projectId + '/public-pins')
       .then(function(r) { return r.ok ? r.json() : { pins: [] }; })
       .then(function(d) { pins = d.pins || []; renderPins(); })
@@ -2352,6 +2364,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   window.addEventListener('keydown', function(ev) {
     if (ev.key === 'Escape') {
       closeActivePin();
+      if (prdDrawer) setPrdDrawer(false);
+      closeReqMenu();
       if (activeComposer) {
         activeComposer.remove();
         activeComposer = null;
@@ -2501,20 +2515,23 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     var row = document.createElement('div');
     row.className = 'ai-cites';
     citations.forEach(function(citation) {
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ai-cite';
-      btn.textContent = citation.label;
-      btn.addEventListener('click', function() {
-        if (citation.pagePath && citation.pagePath !== pagePath) {
-          window.location.href = mountPrefix + encodeURI(citation.pagePath);
-        } else if (citation.ruleCode) {
-          setPrdDrawer(true);
-        } else if (citation.pagePath) {
-          showOverlayToast(aiText('已在当前页面', 'Already on this page'));
-        }
-      });
-      row.appendChild(btn);
+      var canNavigate = Boolean(citation.pagePath || (citation.ruleCode && shareToolbar));
+      var el = document.createElement(canNavigate ? 'button' : 'span');
+      if (canNavigate) el.type = 'button';
+      el.className = canNavigate ? 'ai-cite' : 'ai-cite ai-cite-static';
+      el.textContent = citation.label;
+      if (canNavigate) {
+        el.addEventListener('click', function() {
+          if (citation.pagePath && citation.pagePath !== pagePath) {
+            window.location.href = mountPrefix + encodeURI(citation.pagePath);
+          } else if (citation.ruleCode && shareToolbar) {
+            setPrdDrawer(true);
+          } else if (citation.pagePath) {
+            showOverlayToast(aiText('已在当前页面', 'Already on this page'));
+          }
+        });
+      }
+      row.appendChild(el);
     });
     aiLog.appendChild(row);
     if (aiScroll) aiScroll.scrollTop = aiScroll.scrollHeight;
@@ -2721,25 +2738,13 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     }
   }
 
-  if (forcedBrand && (!isTopFrame || isEmbed)) {
-    var brand = document.createElement('div');
-    brand.className = 'dock'; brand.textContent = 'Lingo AI'; shadow.appendChild(brand);
-  }
-  if (isTopFrame && !isClean && !isEmbed) {
-    var gemSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.2 19.8 8.4 17 19.6 12 22 7 19.6 4.2 8.4 12 2.2Z" fill="#10B981"/><path d="M12 2.2 16.2 9.4 12 13.8 7.8 9.4 12 2.2Z" fill="#A7F3D0" fill-opacity="0.85"/></svg>';
-    var sparkSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 14 9l5.5 2-5.5 2-2 5.5-2-5.5-5.5-2L10 9l2-5.5z"/></svg>';
-
-    var dock = document.createElement('div');
-    dock.className = 'dock';
-    var homeHref = hasParentOrigin ? parentOrigin + '/' : '/';
-    dock.innerHTML =
-      '<a class="badge" href="' + homeHref.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '" target="_blank" rel="noopener noreferrer">' + gemSvg + '<span>Lingo</span><span class="badge-ver">v' + version + '</span></a>' +
+  function mountToolbar(dock) {
+    dock.insertAdjacentHTML('beforeend',
       '<button type="button" class="btn" id="vpBtn">' + prdText('手机视图', 'Mobile') + '</button>' +
       '<button type="button" class="btn" id="pinBtn">' + prdText('定点批注', 'Drop Pin') + '</button>' +
       '<button type="button" class="btn" id="prdBtn">' + prdText('PRD 规范', 'PRD Spec') + '</button>' +
-      '<button type="button" class="btn on" id="aiToggleBtn">' + prdText('问原型', 'Ask AI') + '</button>' +
-      '<button type="button" class="btn" id="lgBtn">' + prdText('EN', '中') + '</button>';
-    shadow.appendChild(dock);
+      (shareAiChat ? '<button type="button" class="btn on" id="aiToggleBtn">' + prdText('问原型', 'Ask AI') + '</button>' : '') +
+      '<button type="button" class="btn" id="lgBtn">' + prdText('EN', '中') + '</button>');
     reqSwitch = document.createElement('div');
     reqSwitch.className = 'req-switch';
     shadow.appendChild(reqSwitch);
@@ -2791,8 +2796,10 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       setPrdDrawer(!prdDrawer.classList.contains('open'));
     };
     prdDrawer.querySelector('#prdClose').onclick = function() { setPrdDrawer(false); };
+  }
 
-    /* Bottom-Center Floating ⌘J Spotlight Q&A Dock (Matches Workspace Style 1:1) */
+  function mountAiBar() {
+    var sparkSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 14 9l5.5 2-5.5 2-2 5.5-2-5.5-5.5-2L10 9l2-5.5z"/></svg>';
     aiBackdrop = document.createElement('div');
     aiBackdrop.className = 'ai-backdrop';
     aiBackdrop.id = 'aiBackdrop';
@@ -2839,8 +2846,19 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       aiSendBtn.textContent = aiText('问原型','Ask');
     };
 
+    var reopenBtn = null;
+    if (!shareToolbar) {
+      reopenBtn = document.createElement('button');
+      reopenBtn.type = 'button';
+      reopenBtn.id = 'aiReopenBtn';
+      reopenBtn.className = 'ai-reopen-pill hidden';
+      reopenBtn.textContent = prdText('问原型', 'Ask AI');
+      reopenBtn.onclick = function() { setAiBarVisible(true); setAiDrawer(true); if (aiInput) aiInput.focus(); };
+      shadow.appendChild(reopenBtn);
+    }
+
     ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach(function(type) {
-      [aiDrawer, aiForm, dock, prdDrawer, reqSwitch, reqMenu].forEach(function(panel) {
+      [aiDrawer, aiForm, reopenBtn].forEach(function(panel) {
         if (panel) panel.addEventListener(type, function(e) { e.stopPropagation(); });
       });
       aiBackdrop.addEventListener(type, function(e) {
@@ -2855,17 +2873,17 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       setAiDrawer(false);
     }, { passive: false });
 
-    syncPinSheetDockOffset();
     syncVisualViewport();
 
     function setAiBarVisible(visible) {
       aiDock.classList.toggle('hidden', !visible);
       if (aiBtn) aiBtn.classList.toggle('on', visible);
+      if (reopenBtn) reopenBtn.classList.toggle('hidden', visible);
       if (!visible) setAiDrawer(false);
       syncPinSheetDockOffset();
     }
 
-    aiBtn.onclick = function() {
+    if (aiBtn) aiBtn.onclick = function() {
       var isHidden = aiDock.classList.contains('hidden');
       if (isHidden) {
         setAiBarVisible(true);
@@ -2898,12 +2916,29 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
         if (aiInput) aiInput.focus();
       } else if (ev.key === 'Escape') {
         setAiDrawer(false);
-        setPrdDrawer(false);
-        closeReqMenu();
       }
     });
+  }
+  if (forcedBrand && !isClean && (!isTopFrame || isEmbed)) {
+    var brand = document.createElement('div');
+    brand.className = 'dock'; brand.textContent = 'Lingo AI'; shadow.appendChild(brand);
+  }
+  if (isTopFrame && !isClean && !isEmbed) {
+    var gemSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.2 19.8 8.4 17 19.6 12 22 7 19.6 4.2 8.4 12 2.2Z" fill="#10B981"/><path d="M12 2.2 16.2 9.4 12 13.8 7.8 9.4 12 2.2Z" fill="#A7F3D0" fill-opacity="0.85"/></svg>';
+    var dock = document.createElement('div');
+    dock.className = shareToolbar ? 'dock' : 'dock dock-badge-only';
+    var homeHref = hasParentOrigin ? parentOrigin + '/' : '/';
+    dock.innerHTML = '<a class="badge" href="' + homeHref.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '" target="_blank" rel="noopener noreferrer">' + gemSvg +
+      (shareToolbar ? '<span>Lingo</span><span class="badge-ver">v' + version + '</span>' : '<span>' + prdText('灵果 AI','Lingo AI') + '</span>') + '</a>';
+    shadow.appendChild(dock);
+    if (shareToolbar) mountToolbar(dock);
+    if (shareAiChat) mountAiBar();
+    ['pointerdown','mousedown','touchstart','click'].forEach(function(type) {
+      [dock, prdDrawer, reqSwitch].forEach(function(panel) {
+        if (panel) panel.addEventListener(type, function(event) { event.stopPropagation(); });
+      });
+    });
   } else {
-    syncPinSheetDockOffset();
     if (isEmbed && window.parent !== window && parentTarget) {
       window.addEventListener('keydown', function(ev) {
         if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === 'j') {
@@ -2914,6 +2949,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     }
   }
 
+  syncPinSheetDockOffset();
   window.addEventListener('message', function(ev) {
     if (!isEmbed || window.parent === window) return;
     if (ev.source !== window.parent || !(ev.origin === parentOrigin && parentOrigin || !opaqueOrigin && ev.origin === window.location.origin)) return;
@@ -3177,7 +3213,10 @@ async function servePrototypeFile(
     const parentOrigin = httpOrigin(CONFIG.APP_ORIGIN) || (requestHost ? httpOrigin(`${res.req.protocol}://${requestHost}`) : '');
     const visitorCapToken = project.passcode_enabled ? signVisitorCapabilityToken(project.id, project.passcode) : '';
     const safeJson = (val: unknown) => JSON.stringify(val).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+    const shareToolbar = project.share_toolbar_enabled !== false;
+    const shareAiChat = project.share_ai_chat_enabled !== false;
     const bootPayload = {
+      shareToolbar, shareAiChat,
       projectId: String(project.id),
       slug: String(project.slug),
       version: String(res.locals.servedVersion),
@@ -3199,7 +3238,7 @@ async function servePrototypeFile(
       project.id
     )}" data-lingo-slug="${escapeHtml(project.slug)}" data-version="${
       res.locals.servedVersion
-    }" data-page="${escapeHtml(relPage)}" data-watermark="${
+    }" data-page="${escapeHtml(relPage)}" data-share-toolbar="${shareToolbar ? '1' : '0'}" data-share-ai-chat="${shareAiChat ? '1' : '0'}" data-watermark="${
       project.watermark_enabled ? '1' : '0'
     }" data-watermark-text="${escapeHtml(project.watermark_text)}" data-guard-interval="${guardInterval}"></script>`;
 

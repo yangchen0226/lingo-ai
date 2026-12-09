@@ -72,6 +72,8 @@ export interface ProjectSummary {
   shareUrl: string;
   passcodeEnabled: boolean;
   watermarkEnabled: boolean;
+  shareToolbarEnabled?: boolean;
+  shareAiChatEnabled?: boolean;
   expiryDays: number;
   totalViews: number;
   unreadPins: number;
@@ -532,6 +534,8 @@ export interface ProjectDetail {
   passcode: string;
   watermarkEnabled: boolean;
   watermarkText: string;
+  shareToolbarEnabled?: boolean;
+  shareAiChatEnabled?: boolean;
   expiryDays: number;
   expiresAt: number | null;
   sourcePull?: SourcePullInfo;
@@ -782,6 +786,8 @@ export const api = {
       refreshPasscode: boolean;
       watermarkEnabled: boolean;
       watermarkText: string;
+      shareToolbarEnabled: boolean;
+      shareAiChatEnabled: boolean;
       expiryDays: number;
       sourcePullEnabled: boolean;
     }>,

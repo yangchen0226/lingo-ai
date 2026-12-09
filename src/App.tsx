@@ -397,6 +397,8 @@ export function App() {
               currentVersion: updatedProject.currentVersion,
               passcodeEnabled: updatedProject.passcodeEnabled,
               watermarkEnabled: updatedProject.watermarkEnabled,
+              shareToolbarEnabled: updatedProject.shareToolbarEnabled,
+              shareAiChatEnabled: updatedProject.shareAiChatEnabled,
               expiryDays: updatedProject.expiryDays,
               totalViews: updatedProject.totalViews,
               unreadPins: updatedProject.unreadPins,
@@ -3321,6 +3323,65 @@ export function App() {
                           <Icon name="key" size={13} />
                         </button>
                       </div>
+                    );
+                  })()}
+
+                  {(() => {
+                    const shareToolbarOn = activeProject.shareToolbarEnabled !== false;
+                    return (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={shareToolbarOn}
+                        className={`lg-toggle-chip ${shareToolbarOn ? 'active' : ''}`}
+                        title={t.shareToolbarHint}
+                        aria-label={t.shareToolbarAria}
+                        disabled={settingsBusy}
+                        onClick={() =>
+                          handlePatchSettings({ shareToolbarEnabled: !shareToolbarOn })
+                        }
+                      >
+                        <Icon name="panelTop" size={13} />
+                        <span>{t.shareToolbarLabel}</span>
+                        {!shareToolbarOn && (
+                          <span className="lg-sec-hint-inline is-muted">
+                            {t.shareToolbarOffBadge}
+                          </span>
+                        )}
+                        <span
+                          className={`lg-mini-switch ${shareToolbarOn ? 'on' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <span />
+                        </span>
+                      </button>
+                    );
+                  })()}
+
+                  {(() => {
+                    const shareAiChatOn = activeProject.shareAiChatEnabled !== false;
+                    return (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={shareAiChatOn}
+                        className={`lg-toggle-chip ${shareAiChatOn ? 'active' : ''}`}
+                        title={t.shareAiChatHint}
+                        aria-label={t.shareAiChatLabel}
+                        disabled={settingsBusy}
+                        onClick={() =>
+                          handlePatchSettings({ shareAiChatEnabled: !shareAiChatOn })
+                        }
+                      >
+                        <Icon name="sparkles" size={13} />
+                        <span>{t.shareAiChatLabel}</span>
+                        <span
+                          className={`lg-mini-switch ${shareAiChatOn ? 'on' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <span />
+                        </span>
+                      </button>
                     );
                   })()}
 

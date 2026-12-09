@@ -1469,7 +1469,8 @@ body::-webkit-scrollbar {
   align-items: center;
   justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 8px;
+  row-gap: 9px;
+  column-gap: 8px;
   margin-top: 18px;
   padding-top: 16px;
   border-top: 1px solid var(--line-subtle);
@@ -1495,6 +1496,7 @@ body::-webkit-scrollbar {
   font-size: 12px;
   font-weight: 550;
   color: var(--ink-700);
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.2s;
 }
@@ -1522,6 +1524,7 @@ body::-webkit-scrollbar {
   padding: 2px;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   transition: background 0.2s;
 }
 
@@ -1559,6 +1562,11 @@ body::-webkit-scrollbar {
   border-radius: 6px;
   background: rgba(16, 185, 129, 0.1);
   white-space: nowrap;
+}
+
+.lg-sec-hint-inline.is-muted {
+  color: var(--ink-500);
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .lg-recent-strip {
@@ -5708,6 +5716,8 @@ body::-webkit-scrollbar {
     padding: 4px 10px;
     gap: 5px;
     font-size: 11.5px;
+    flex-wrap: wrap;
+    white-space: normal;
   }
 
   .lg-sec-hint-inline {
