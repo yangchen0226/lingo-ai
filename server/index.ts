@@ -166,7 +166,8 @@ if (require.main === module) {
         console.log(`Lingo AI server listening on http://0.0.0.0:${CONFIG.PORT}`);
       });
 
-      server.requestTimeout=Math.max(server.requestTimeout || 0,300_000);
+      server.headersTimeout = 60_000;
+      server.requestTimeout = 1_800_000;
       let maintenance:Promise<unknown>|undefined;
       const gcTimer = setInterval(() => {
         maintenance ??= runMaintenanceGc().catch(() => console.warn('维护清理失败')).finally(() => { maintenance = undefined; });

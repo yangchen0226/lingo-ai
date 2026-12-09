@@ -178,6 +178,7 @@ function runMulterSingle(req: Request, res: Response, filename: string, fileSize
     const cleanupAbort = () => {
       if (settled) return;
       settled = true;
+      req.off('timeout', onAbort);
       req.off('aborted', onAbort);
       req.off('error', onAbort);
       req.off('close', onClose);
@@ -186,8 +187,11 @@ function runMulterSingle(req: Request, res: Response, filename: string, fileSize
     };
     const onAbort = () => cleanupAbort();
     const onClose = () => { if (!req.complete) cleanupAbort(); };
-    req.once('aborted', onAbort).once('error', onAbort).once('close', onClose);
+    req.setTimeout(120_000);
+    req.once('timeout', onAbort).once('aborted', onAbort).once('error', onAbort).once('close', onClose);
     multer({ storage: ingestStorage(filename), limits: { fileSize, files: 1, fields, parts } }).single('file')(req, res, (error?: any) => {
+      req.off('timeout', onAbort);
+      req.setTimeout(600_000);
       req.off('aborted', onAbort);
       req.off('error', onAbort);
       req.off('close', onClose);
@@ -807,10 +811,11 @@ async function mcpUploadHandler(req:Request,res:Response,next:express.NextFuncti
       if(Number(req.get('content-length'))>ticket.max_bytes) throw new Error('PACKAGE_TOO_LARGE');
       const body=new PassThrough();
       const abort=()=>body.destroy(new Error('UPLOAD_ABORTED'));
-      req.once('aborted',abort).once('error',abort).pipe(body);
+      req.setTimeout(120_000);
+      req.once('timeout',abort).once('aborted',abort).once('error',abort).pipe(body);
       try {
         await pipeline(body,new Transform({transform(chunk,_encoding,callback){received+=chunk.length; callback(received>ticket.max_bytes?new Error('PACKAGE_TOO_LARGE'):null,chunk);}}),fs.createWriteStream(tmp,{flags:'wx',mode:0o600}));
-      } finally { req.unpipe(body); req.off('aborted',abort).off('error',abort); }
+      } finally { req.off('timeout',abort).off('aborted',abort).off('error',abort); req.setTimeout(600_000); req.unpipe(body); }
     }
     if(!received) throw new Error('INVALID_ARCHIVE');
     const filePath=tmp;
