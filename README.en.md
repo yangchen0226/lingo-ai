@@ -72,6 +72,8 @@ See [SECURITY.md](./SECURITY.md) before exposing an instance to the public inter
 
 ## MCP Configuration
 
+For ZIPs larger than a few MB, call `lingo_prepare_upload` and run its curl example to stream the local archive to `/api/mcp/upload`. Use the one-time `lup_` ticket, not your PAT or inline base64. Omit the selector to create a project; pass its `projectId` or `slug` to update the same share link. The response reports skipped files separately from ignored OS metadata.
+
 ```json
 {
   "mcpServers": {

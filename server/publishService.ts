@@ -8,7 +8,7 @@ import { DbAdapter, DbSession, getDb } from './db';
 import { checkDiskFreeze, getUserEffectiveQuota, EffectiveQuota } from './quotaService';
 import { ensurePanorama, sanitizeCardOffsets } from './requirements';
 import { regeneratePrdPreservingManual,savePrd } from './prdStore';
-import { extractAndAnalyzeUpload } from './zipEngine';
+import { extractAndAnalyzeFile, extractAndAnalyzeUpload, skipReport, SkipReport } from './zipEngine';
 
 export interface PublishInput {
   user?: AuthUser | null;
@@ -21,7 +21,7 @@ export interface PublishInput {
   preferredName?: string;
 }
 export type PublishOutcome = {requiresAuth: true; stagingToken: string; summary: Record<string, unknown>} |
-  {requiresAuth: false; project: Record<string, any>; version: number; finalizePrd: () => Promise<number>};
+  ({requiresAuth: false; project: Record<string, any>; version: number; finalizePrd: () => Promise<number>} & SkipReport);
 export class PublishError extends Error {
   constructor(code: string, readonly detail: string) { super(code); }
 }
@@ -176,6 +176,7 @@ async function prepareStagingClaim(
   const scanDetail = Array.isArray(metadataSource?.scanDetail)
     ? metadataSource.scanDetail.filter((item: unknown) => item !== 'requirements_truncated')
     : [];
+  await session.run('UPDATE project_versions SET skipped_json=? WHERE project_id=? AND version_num=1',[JSON.stringify(skipReport(metadataSource)),projectId]);
   await saveScan(session,projectId,1,staging.content_sha256,staging.scan_status || 'unknown',scanDetail, metadataSource?.riskScore ?? 0);
   await savePrd(session,projectId,1,`${projectName} · PRD`,{rules:[],markdownZh:'',markdownEn:'',generatedBy:'pending',tokenCost:0},promptVersion);
 
@@ -193,20 +194,27 @@ async function prepareStagingClaim(
 }
 
 export async function publishPrototypeBuffer(input: PublishInput): Promise<PublishOutcome> {
-  const {user, buffer, originalFilename, targetProjectId, changelog, preferredName} = input;
+  return publish(input,input.buffer.length,dir=>extractAndAnalyzeUpload(input.buffer,input.originalFilename,dir));
+}
+type FileInput=Omit<PublishInput,'buffer'> & {filePath:string};
+export async function publishPrototypeFile(input:FileInput):Promise<PublishOutcome> {
+  return publish(input,(await fs.promises.stat(input.filePath)).size,dir=>extractAndAnalyzeFile(input.filePath,input.originalFilename,dir));
+}
+async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:(dir:string)=>ReturnType<typeof extractAndAnalyzeFile>):Promise<PublishOutcome> {
+  const {user, originalFilename, targetProjectId, changelog, preferredName} = input;
   if ((await checkDiskFreeze()).frozen) throw new Error('DISK_FROZEN');
   const db = await getDb();
   const quota = user ? await getUserEffectiveQuota(user.id) : null;
   const maxBytes = quota?.maxUploadBytes ?? await getConfigValue<number>('upload.max_upload_mb_free') * 2**20;
 
-  if (buffer.length > maxBytes) {
+  if (bytes > maxBytes) {
     throw new PublishError('PACKAGE_TOO_LARGE', `上传包超过当前套餐上限 (${Math.round(maxBytes / (1024 * 1024))}MB)`);
   }
 
   if (!user || !targetProjectId) {
     const stagingId = crypto.randomUUID();
     const stagingDir = path.join(CONFIG.STORAGE_DIR, '_staging', stagingId);
-    const info = await extractAndAnalyzeUpload(buffer, originalFilename, stagingDir);
+    const info = await extract(stagingDir);
     const now = Date.now();
     await db.run(
       `INSERT INTO upload_stagings (
@@ -220,10 +228,10 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
         info.entryFile,
         info.fileCount,
         info.totalBytes,
-        JSON.stringify({panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore,shareToolbarEnabled:input.shareToolbarEnabled,shareAiChatEnabled:input.shareAiChatEnabled}),
+        JSON.stringify({...skipReport(info),panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore,shareToolbarEnabled:input.shareToolbarEnabled,shareAiChatEnabled:input.shareAiChatEnabled}),
         JSON.stringify(info.domDigest),
         now + CONFIG.STAGING_TTL_MS,
-        now,buffer.length,info.archiveSha256,info.scanStatus
+        now,bytes,info.archiveSha256,info.scanStatus
       ]
     ).catch(async error => {
       await fs.promises.rm(stagingDir,{recursive:true,force:true});
@@ -234,7 +242,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
       try {
         const claimed = await prepareStagingClaim(db,user,stagingId,preferredName,changelog);
         if (!claimed) throw new Error('STAGING_EXPIRED');
-        return {requiresAuth:false,...claimed,version:1};
+        return {requiresAuth:false,...claimed,...skipReport(info),version:1};
       } catch (error) {
         fs.rmSync(stagingDir,{recursive:true,force:true});
         await db.run('DELETE FROM upload_stagings WHERE id=? AND claimed_by IS NULL',[stagingId]);
@@ -245,6 +253,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
       requiresAuth: true,
       stagingToken: stagingId,
       summary: {
+        ...skipReport(info),
         filename: originalFilename,
         title: deriveProjectName(originalFilename, info.domDigest[0]?.title),
         entryFile: info.entryFile,
@@ -267,7 +276,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
     }
     let nextVer = 0;
     const verDir = path.join(CONFIG.STORAGE_DIR, existing.id, `version-${crypto.randomUUID()}`);
-    const info = await extractAndAnalyzeUpload(buffer, originalFilename, verDir);
+    const info = await extract(verDir);
     try {
     await db.transaction(async session => {
     if (db.engine === 'postgres') await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[user!.id]);
@@ -308,6 +317,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
       ]
     );
 
+    await session.run('UPDATE project_versions SET skipped_json=? WHERE project_id=? AND version_num=?',[JSON.stringify(skipReport(info)),existing.id,nextVer]);
     await saveScan(session,existing.id,nextVer,info.archiveSha256,info.scanStatus,info.scanDetail,info.riskScore);
     await session.run(`UPDATE projects SET current_version = ?, updated_at = ?, share_toolbar_enabled = COALESCE(?, share_toolbar_enabled), share_ai_chat_enabled = COALESCE(?, share_ai_chat_enabled) WHERE id = ?`, [
       nextVer,
@@ -322,7 +332,7 @@ export async function publishPrototypeBuffer(input: PublishInput): Promise<Publi
     const finalizePrd = () => regeneratePrdPreservingManual(db,existing,nextVer);
 
     const updatedRow = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [existing.id]);
-    return { requiresAuth:false, project:updatedRow, version:nextVer, finalizePrd };
+    return { requiresAuth:false, project:updatedRow, version:nextVer, finalizePrd,...skipReport(info) };
   }
 
 }

@@ -781,13 +781,16 @@ gatewayRouter.post('/p/:slug/heartbeat', visitorCors, createRateLimiter('heartbe
 });
 
 // 4. Closed Shadow DOM Overlay & Anti-Tamper Watermark Script
-const OVERLAY_SCRIPT_SOURCE = `(function() {
+export const OVERLAY_PROTOCOL_VERSION = 'lingo-overlay-2';
+
+export const OVERLAY_SCRIPT_SOURCE = `(function() {
   var boot = (typeof window !== 'undefined' && window.__lingoOverlayBoot && typeof window.__lingoOverlayBoot === 'object')
     ? window.__lingoOverlayBoot
     : null;
   var scriptEl = document.currentScript || document.querySelector('script[data-lingo-slug]');
   if (!scriptEl && !boot) return;
 
+  var PROTOCOL = ${JSON.stringify(OVERLAY_PROTOCOL_VERSION)};
   var projectId = (boot && boot.projectId) || (scriptEl && scriptEl.getAttribute('data-project-id')) || '';
   var slug = (boot && boot.slug) || (scriptEl && scriptEl.getAttribute('data-lingo-slug')) || '';
   var version = String((boot && boot.version) || (scriptEl && scriptEl.getAttribute('data-version')) || '1');
@@ -798,6 +801,18 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
   var parentOrigin = (boot && boot.parentOrigin) || (scriptEl && scriptEl.getAttribute('data-parent-origin')) || '';
   var opaqueOrigin = window.origin === 'null' || window.location.origin === 'null';
+  // Derive trusted origin strictly from window.location.href so prototype-controlled <base href> cannot widen scope
+  var trustedOrigin = '';
+  try { trustedOrigin = new URL(window.location.href || '').origin; } catch (e) {}
+  if (!trustedOrigin || trustedOrigin === 'null') trustedOrigin = window.location.origin;
+
+  function mark() {
+    try { Object.defineProperty(window, '__LINGO_OVERLAY_MOUNTED__', { value: true, writable: false, configurable: false }); } catch (e) {}
+    try { Object.defineProperty(window, '__LINGO_PROTO_SLUG__', { value: slug, writable: false, configurable: false }); } catch (e) {}
+    try { Object.defineProperty(window, '__LINGO_OVERLAY_VERSION__', { value: PROTOCOL, writable: false, configurable: false }); } catch (e) {}
+  }
+  mark();
+
   var hasParentOrigin = /^https?:\\/\\//.test(parentOrigin);
   var parentTarget = hasParentOrigin ? parentOrigin : (!opaqueOrigin && window.location.origin ? window.location.origin : '');
   var projectPrefix = '/s/' + encodeURIComponent(slug) + '/';
@@ -827,24 +842,475 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   var forcedBrand = boot ? Boolean(boot.forcedBrand) : (scriptEl && scriptEl.getAttribute('data-forced-brand') === '1');
   var guardIntervalMs = Number((boot && boot.guardInterval) || (scriptEl && scriptEl.getAttribute('data-guard-interval'))) || 1000;
   var visitId = params.get('vid') || '';
+  var lang = !shareToolbar && /^en/i.test((window.navigator || {}).language || '') ? 'en' : 'zh';
+  var ovState = { pinMode: false };
+  var shadow = null;
 
-  // Axure / Figma prototypes frequently nest several child iframes. Only the
-  // main prototype frame may render the floating dock & pin layer; inside a
-  // nested child frame we bail out so reviewers never see duplicated tool
-  // bubbles.
+  // Multi-level ancestor detection + opaque-origin handshake.
+  // Axure / Figma / multi-page prototypes may nest iframes arbitrarily deep.
+  // Every frame installs link interception & hop-by-hop protocol relay, while only the
+  // prototype root renders watermark, forced brand, floating dock, and pins.
   var isTopFrame = window.self === window.top;
-  var parentHasOverlay = false;
-  try {
-    parentHasOverlay = window.parent !== window.self && (Boolean(window.parent.__LINGO_OVERLAY_MOUNTED__) || !!window.parent.document.querySelector('lingo-guard-root'));
-  } catch (e) {
-    parentHasOverlay = false;
+  function isSameProtoAncestor(p) {
+    if (!p) return false;
+    var hasMarker = (p.__LINGO_OVERLAY_VERSION__ === PROTOCOL || p.__LINGO_OVERLAY_MOUNTED__ === true) &&
+      p.__LINGO_PROTO_SLUG__ === slug;
+    if (!hasMarker) return false;
+    var pPath = String((p.location && p.location.pathname) || '');
+    return pPath.indexOf(projectPrefix) === 0;
   }
-  if (!isTopFrame && parentHasOverlay) return;
+  function findProtoRoot() {
+    var w = window;
+    for (var guard = 0; guard < 32; guard++) {
+      var p;
+      try { p = w.parent; } catch (e) { break; }
+      if (!p || p === w) break;
+      try {
+        if (!isSameProtoAncestor(p)) break;
+      } catch (e) {
+        break;
+      }
+      w = p;
+    }
+    return w;
+  }
+  var protoRoot = findProtoRoot();
+  var sameOriginChild = protoRoot !== window;
+  // Hop-by-hop delegation: every child frame delegates strictly to its immediate window.parent
+  // so every receiver can authenticate ev.source against window.frames.
+  var delegate = sameOriginChild ? window.parent : null;
+  var isProtoRoot = !sameOriginChild;
+  // Preserve embed bridge even after in-iframe relative link navigation that omits ?embed=1
+  var isEmbed = params.get('embed') === '1' || (!isTopFrame && isProtoRoot && Boolean(parentTarget));
+
+  var rootCleanups = [];
+  function addRootListener(target, type, fn, opts) {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, fn, opts);
+    rootCleanups.push(function() {
+      try {
+        if (typeof target.removeEventListener === 'function') target.removeEventListener(type, fn, opts);
+      } catch (e) {}
+    });
+  }
+
+  var rootUiCleanup = null;
+  function teardownRootUi() {
+    if (typeof rootUiCleanup === 'function') {
+      var cleanup = rootUiCleanup;
+      rootUiCleanup = null;
+      try { cleanup(); } catch (e) {}
+    }
+  }
+
+  var myNonce = '';
+  var helloTimers = [];
+  var helloSettled = !(!isTopFrame && isProtoRoot && opaqueOrigin);
+  var pendingChildNav = null;
+  var pendingChildNavTimer = null;
+  function clearHelloTimers() {
+    for (var i = 0; i < helloTimers.length; i++) {
+      try { clearTimeout(helloTimers[i]); } catch (e) {}
+    }
+    helloTimers = [];
+  }
+  function clearPendingChildNavTimer() {
+    if (pendingChildNavTimer) {
+      try { clearTimeout(pendingChildNavTimer); } catch (e) {}
+      pendingChildNavTimer = null;
+    }
+  }
+  function makeNonce() {
+    try {
+      var c = (typeof crypto !== 'undefined' && crypto) || (window && window.crypto);
+      if (c && typeof c.getRandomValues === 'function') {
+        var buf = new Uint8Array(16);
+        c.getRandomValues(buf);
+        var hex = '';
+        for (var i = 0; i < buf.length; i++) {
+          hex += ('0' + buf[i].toString(16)).slice(-2);
+        }
+        return hex;
+      }
+    } catch (e) {}
+    return Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+  }
+
+  function isDirectChildFrame(src) {
+    if (!src || src === window || src === window.parent) return false;
+    try {
+      var frames = window.frames;
+      if (frames && typeof frames.length === 'number') {
+        for (var i = 0; i < frames.length; i++) {
+          if (frames[i] === src) return true;
+        }
+        return false;
+      }
+    } catch (e) {}
+    try {
+      if (src.parent === window) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function isParentListening() {
+    if (sameOriginChild) {
+      try { return Boolean(window.parent && window.parent.__LINGO_OVERLAY_LISTENING__); } catch (e) {}
+      return false;
+    }
+    return Boolean(!isProtoRoot && delegate);
+  }
+
+  function postToDelegate(msg) {
+    if (!delegate || typeof delegate.postMessage !== 'function') return false;
+    try {
+      delegate.postMessage(msg, '*');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function flushPendingChildNav() {
+    if (!pendingChildNav) return;
+    clearPendingChildNavTimer();
+    var item = pendingChildNav;
+    pendingChildNav = null;
+    postToDelegate({
+      type: 'LINGO_PROTO_NAVIGATE',
+      slug: slug,
+      v: PROTOCOL,
+      url: item.url,
+      selfOnly: Boolean(item.selfOnly)
+    });
+  }
+
+  function isInPrototypeScope(urlObj) {
+    if (!urlObj) return false;
+    if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') return false;
+    if (!trustedOrigin || trustedOrigin === 'null') return false;
+    return urlObj.origin === trustedOrigin && urlObj.pathname.indexOf(projectPrefix) === 0;
+  }
+
+  function preserveRootQueryParams(nextUrl, currentSearch) {
+    try {
+      var keep = new URLSearchParams(currentSearch || '');
+      ['embed', 'vid'].forEach(function(k) {
+        if (keep.has(k) && !nextUrl.searchParams.has(k)) {
+          nextUrl.searchParams.set(k, keep.get(k));
+        }
+      });
+    } catch (e) {}
+    return nextUrl;
+  }
+
+  function pinVersionMount(nextUrl) {
+    // Keep unversioned /s/<slug>/... absolute links pinned to the active /s/<slug>/__vN/ mount
+    if (mountPrefix === versionPrefix &&
+        nextUrl.pathname.indexOf(projectPrefix) === 0 &&
+        nextUrl.pathname.indexOf(projectPrefix + '__v') !== 0) {
+      nextUrl.pathname = versionPrefix + nextUrl.pathname.slice(projectPrefix.length);
+    }
+    return nextUrl;
+  }
+
+  function navigateWindowLocation(targetWin, targetUrlObj, preserveFromSearch) {
+    var loc = targetWin.location;
+    var next = pinVersionMount(new URL(targetUrlObj.href));
+    if (preserveFromSearch !== null && preserveFromSearch !== undefined) {
+      preserveRootQueryParams(next, preserveFromSearch);
+    }
+    if (next.pathname === loc.pathname && next.search === loc.search) {
+      loc.hash = next.hash;
+      return;
+    }
+    if (typeof loc.assign === 'function') {
+      loc.assign(next.href);
+    } else {
+      loc.href = next.href;
+    }
+  }
+
+  function sanitizeRelayPayload(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.type === 'LINGO_PAGE_LOADED') {
+      return {
+        type: 'LINGO_PAGE_LOADED',
+        pagePath: String(payload.pagePath || '').slice(0, 512),
+        routeKey: String(payload.routeKey || '').slice(0, 1024),
+        title: String(payload.title || '').slice(0, 200)
+      };
+    }
+    if (payload.type === 'LINGO_PIN_CREATED') {
+      return { type: 'LINGO_PIN_CREATED' };
+    }
+    if (payload.type === 'LINGO_OPEN_REVIEW') {
+      return { type: 'LINGO_OPEN_REVIEW' };
+    }
+    return null;
+  }
+
+  function isAnchorWithHref(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (String(node.tagName || '').toLowerCase() !== 'a') return false;
+    var h = (node.getAttribute && node.getAttribute('href')) ||
+      (node.getAttributeNS && node.getAttributeNS('http://www.w3.org/1999/xlink', 'href'));
+    return Boolean(h);
+  }
+
+  function findAnchor(targetNode) {
+    var el = targetNode;
+    if (!el) return null;
+    if (el.nodeType === 3) el = el.parentElement || el.parentNode;
+    if (!el || el.nodeType !== 1) return null;
+    if (typeof el.closest === 'function') {
+      try {
+        var found = el.closest('a[href], a[xlink\\\\:href]');
+        if (found) return found;
+      } catch (err) {
+        try {
+          var foundPlain = el.closest('a[href]');
+          if (foundPlain) return foundPlain;
+        } catch (err2) {}
+      }
+    }
+    var cur = el;
+    for (var depth = 0; cur && depth < 64; depth++) {
+      if (isAnchorWithHref(cur)) return cur;
+      cur = cur.parentElement || cur.parentNode;
+    }
+    return null;
+  }
+
+  var sendHelloToParent = function() {};
+
+  function installLinkInterceptor() {
+    if (typeof document.addEventListener !== 'function') return;
+    // Under strict CSP sandbox, both target="_top" and target="_parent"
+    // resolve to an ancestor browsing context and are blocked by the browser.
+    // Intercept in bubble phase so prototype onclick+preventDefault still wins.
+    document.addEventListener('click', function(e) {
+      if (!e || e.defaultPrevented || ovState.pinMode || e.button !== 0 ||
+          e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+
+      var a = findAnchor(e.target);
+      if (!a) return;
+      if (a.hasAttribute && a.hasAttribute('download')) return;
+
+      var target = String((a.getAttribute && a.getAttribute('target')) || '').trim().toLowerCase();
+      if (target !== '_top' && target !== '_parent') return;
+
+      var raw = ((a.getAttribute && a.getAttribute('href')) ||
+        (a.getAttributeNS && a.getAttributeNS('http://www.w3.org/1999/xlink', 'href')) || '').trim();
+      if (!raw) return;
+      if (/^(?:mailto:|tel:|sms:|javascript:|blob:|data:)/i.test(raw)) return;
+
+      var url;
+      try {
+        url = new URL(raw, a.baseURI || document.baseURI || window.location.href);
+      } catch (err) {
+        return;
+      }
+
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+      var inScope = isInPrototypeScope(url);
+      if (!inScope) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof window.open === 'function') {
+          // noopener returns null even on success per HTML spec; never show a false blocked-popup toast
+          window.open(url.href, '_blank', 'noopener,noreferrer');
+        }
+        return;
+      }
+
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      var selfOnly = target === '_parent';
+
+      // Opaque child still awaiting HELLO ACK: queue briefly so a fast click navigates root, not child
+      if (isProtoRoot && !isTopFrame && opaqueOrigin && !helloSettled) {
+        pendingChildNav = { url: url.href, selfOnly: selfOnly };
+        sendHelloToParent();
+        clearPendingChildNavTimer();
+        pendingChildNavTimer = setTimeout(function() {
+          pendingChildNavTimer = null;
+          if (isProtoRoot && pendingChildNav) {
+            var item = pendingChildNav;
+            pendingChildNav = null;
+            try { navigateWindowLocation(window, new URL(item.url), window.location.search); } catch (err) {}
+          }
+        }, 250);
+        return;
+      }
+
+      // Prototype root handles _top and _parent by navigating itself (preserving ?embed & ?vid)
+      if (isProtoRoot) {
+        navigateWindowLocation(window, url, window.location.search);
+        return;
+      }
+
+      // Nested child (same-origin or opaque): delegate hop-by-hop via window.parent.
+      // If a deferred parent overlay hasn't attached its message listener yet, queue until PARENT_READY/ACK.
+      if (isParentListening()) {
+        postToDelegate({ type: 'LINGO_PROTO_NAVIGATE', slug: slug, v: PROTOCOL, url: url.href, selfOnly: selfOnly });
+      } else {
+        pendingChildNav = { url: url.href, selfOnly: selfOnly };
+        sendHelloToParent();
+      }
+    }, false);
+  }
+
+  function broadcastParentReadyToChildren() {
+    try {
+      var frames = window.frames;
+      if (!frames || typeof frames.length !== 'number') return;
+      for (var i = 0; i < frames.length; i++) {
+        var child = frames[i];
+        if (child && child !== window && typeof child.postMessage === 'function') {
+          try { child.postMessage({ type: 'LINGO_PROTO_PARENT_READY', slug: slug, v: PROTOCOL }, '*'); } catch (e) {}
+        }
+      }
+    } catch (e) {}
+  }
+
+  // Every overlay frame (root and nested children) listens for inter-frame protocol messages
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('message', function(ev) {
+      if (!ev || !ev.data || typeof ev.data !== 'object') return;
+      var d = ev.data;
+      if (d.v !== PROTOCOL || d.slug !== slug) return;
+      if (ev.origin && ev.origin !== 'null' && ev.origin !== window.location.origin && ev.origin !== trustedOrigin) return;
+
+      if (d.type === 'LINGO_PROTO_PARENT_READY') {
+        if (ev.source === window.parent) {
+          if (sameOriginChild) {
+            delegate = window.parent;
+            flushPendingChildNav();
+          } else if (isProtoRoot && !isTopFrame && opaqueOrigin) {
+            sendHelloToParent();
+          }
+        }
+        return;
+      }
+
+      if (d.type === 'LINGO_PROTO_HELLO_ACK') {
+        if (myNonce && d.nonce === myNonce && ev.source === window.parent) {
+          clearHelloTimers();
+          helloSettled = true;
+          delegate = window.parent;
+          isProtoRoot = false;
+          isEmbed = false;
+          teardownRootUi();
+          flushPendingChildNav();
+        }
+        return;
+      }
+
+      // All upward child-to-parent messages MUST come from an authenticated direct child in window.frames
+      if (!isDirectChildFrame(ev.source)) return;
+
+      if (d.type === 'LINGO_PROTO_HELLO') {
+        if (typeof d.nonce === 'string' && d.nonce && typeof ev.source.postMessage === 'function') {
+          try {
+            ev.source.postMessage({ type: 'LINGO_PROTO_HELLO_ACK', slug: slug, v: PROTOCOL, nonce: d.nonce }, '*');
+          } catch (e) {}
+        }
+        return;
+      }
+
+      if (d.type === 'LINGO_PROTO_NAVIGATE') {
+        if (typeof d.url !== 'string' || !d.url) return;
+        if (d.selfOnly) {
+          var selfParsed;
+          try { selfParsed = new URL(d.url); } catch (e) { return; }
+          if (!isInPrototypeScope(selfParsed)) return;
+          navigateWindowLocation(window, selfParsed, isProtoRoot ? window.location.search : null);
+          return;
+        }
+        if (!isProtoRoot && delegate) {
+          if (isParentListening()) {
+            postToDelegate({ type: 'LINGO_PROTO_NAVIGATE', slug: slug, v: PROTOCOL, url: d.url });
+          } else {
+            pendingChildNav = { url: d.url, selfOnly: false };
+            sendHelloToParent();
+          }
+          return;
+        }
+        if (isProtoRoot) {
+          var parsed;
+          try { parsed = new URL(d.url); } catch (e) { return; }
+          if (!isInPrototypeScope(parsed)) return;
+          navigateWindowLocation(window, parsed, window.location.search);
+        }
+        return;
+      }
+
+      if (d.type === 'LINGO_PROTO_RELAY') {
+        var sanitized = sanitizeRelayPayload(d.payload);
+        if (!sanitized) return;
+        if (!isProtoRoot && delegate) {
+          postToDelegate({ type: 'LINGO_PROTO_RELAY', slug: slug, v: PROTOCOL, payload: sanitized });
+          return;
+        }
+        if (isProtoRoot && isEmbed && window.parent !== window && parentTarget) {
+          window.parent.postMessage(sanitized, parentTarget);
+        }
+      }
+    });
+    try { Object.defineProperty(window, '__LINGO_OVERLAY_LISTENING__', { value: true, writable: false, configurable: false }); } catch (e) {}
+    broadcastParentReadyToChildren();
+  }
+
+  sendHelloToParent = function() {
+    if (!window.parent || window.parent === window || typeof window.parent.postMessage !== 'function') return;
+    if (!myNonce) myNonce = makeNonce();
+    try {
+      window.parent.postMessage({ type: 'LINGO_PROTO_HELLO', slug: slug, v: PROTOCOL, nonce: myNonce }, '*');
+    } catch (e) {}
+  };
+
+  installLinkInterceptor();
+
+  // Lightweight Cmd/Ctrl+J relay for nested child frames
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', function(ev) {
+      if (isProtoRoot || !delegate) return;
+      if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === 'j') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        postToDelegate({
+          type: 'LINGO_PROTO_RELAY',
+          slug: slug,
+          v: PROTOCOL,
+          payload: { type: 'LINGO_OPEN_REVIEW' }
+        });
+      }
+    });
+  }
+
+  // Same-origin nested child frame: bail out before mounting any duplicate UI/observers
+  if (sameOriginChild) return;
+
+  // Opaque-origin nested frame: optimistically mount as root, but probe parent via postMessage
+  // (also wakes immediately if parent finishes booting later and broadcasts LINGO_PROTO_PARENT_READY)
+  if (!isTopFrame && isProtoRoot && opaqueOrigin && window.parent && typeof window.parent.postMessage === 'function') {
+    sendHelloToParent();
+    if (!isProtoRoot) return;
+    [80, 200, 500, 1200].forEach(function(delay) {
+      helloTimers.push(setTimeout(function() {
+        if (!isProtoRoot) return;
+        sendHelloToParent();
+      }, delay));
+    });
+    helloTimers.push(setTimeout(function() {
+      helloSettled = true;
+    }, 1500));
+  }
+
   if (!opaqueOrigin && !visitorToken && typeof document.addEventListener === 'function') {
     var prefetched = Object.create(null), prefetchCount = 0, hoverTimer;
     function prefetchAnchor(ev) {
       var el = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
-      return !pinMode && el && el.closest('a[href]');
+      return !ovState.pinMode && el && el.closest('a[href]');
     }
     function prefetchDocument(ev) {
       var connection = window.navigator && window.navigator.connection;
@@ -874,14 +1340,14 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     document.addEventListener('focusin', prefetchDocument, passiveCapture);
     document.addEventListener('touchstart', prefetchDocument, passiveCapture);
   }
-  // Preserve embed bridge even after in-iframe relative link navigation that omits ?embed=1
-  var isEmbed = params.get('embed') === '1' || (!isTopFrame && !parentHasOverlay && Boolean(parentTarget));
   var showPins = !isTopFrame || (!isClean && shareToolbar);
 
   // Heartbeat duration reporter for real external visits
+  var heartbeatTimer = null;
   if (visitId) {
     var startTs = Date.now();
-    setInterval(function() {
+    heartbeatTimer = setInterval(function() {
+      if (!isProtoRoot) return;
       var sec = Math.round((Date.now() - startTs) / 1000);
       visitorFetch('/p/' + slug + '/heartbeat', {
         method: 'POST',
@@ -896,9 +1362,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
 
   var host = document.createElement('lingo-guard-root');
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;display:block;';
-  var shadow = host.attachShadow({ mode: 'closed' });
+  shadow = host.attachShadow({ mode: 'closed' });
 
-  var lang = !shareToolbar && /^en/i.test((window.navigator || {}).language || '') ? 'en' : 'zh';
   var reqManifest = null;
   var reqSwitch = null;
   var reqMenu = null;
@@ -1061,7 +1526,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   ].join('\\n');
   shadow.appendChild(style);
 
-  if (watermarkOn) {
+  if (isProtoRoot && watermarkOn) {
     var wmDiv = document.createElement('div');
     wmDiv.className = 'wm';
     shadow.appendChild(wmDiv);
@@ -1219,7 +1684,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   function notifyParentRoute(force) {
-    if (!isEmbed || window.parent === window || !parentTarget) return;
+    if (!isProtoRoot || !isEmbed || window.parent === window || !parentTarget) return;
     var rk = getRouteKey();
     if (!force && rk === lastNotifiedRouteKey) return;
     lastNotifiedRouteKey = rk;
@@ -1654,12 +2119,13 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   pinSheet.addEventListener('click', function(e) {
     if (e && e.stopPropagation) e.stopPropagation();
   });
-  document.addEventListener('click', function() {
+  addRootListener(document, 'click', function() {
     if (activePinId) closeActivePin();
   });
 
   function repositionPins() {
     rafScheduled = false;
+    if (!isProtoRoot) return;
     var vw = window.innerWidth;
     var vh = window.innerHeight;
     var activeAnchorEls = [];
@@ -1811,7 +2277,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   function renderPins() {
-    if (!showPins) return;
+    if (!isProtoRoot || !showPins) return;
     var prevActivePinId = activePinId;
     pinLayer.innerHTML = '';
     pinEntries = [];
@@ -1898,8 +2364,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     reqMenu = null;
   }
 
-  document.addEventListener('click', function() { closeReqMenu(); });
-  window.addEventListener('resize', function() { positionReqMenu(); });
+  addRootListener(document, 'click', function() { closeReqMenu(); });
+  addRootListener(window, 'resize', function() { positionReqMenu(); });
 
   function positionReqMenu() {
     if (!reqMenu || !reqMoreButton) return;
@@ -1977,6 +2443,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   loadPins();
 
   function onRouteChange() {
+    if (!isProtoRoot) return;
     domVersion++;
     notifyParentRoute(false);
     var curRoute = getRouteKey();
@@ -1996,13 +2463,13 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   // Track scroll (capture phase catches nested scrollable containers!), resize, DOM mutations, CSS transitions, and SPA route transitions
-  window.addEventListener('scroll', scheduleReposition, true);
-  window.addEventListener('resize', function() {
+  addRootListener(window, 'scroll', scheduleReposition, true);
+  addRootListener(window, 'resize', function() {
     syncViewportLayout();
     scheduleReposition();
   });
-  window.addEventListener('hashchange', onRouteChange);
-  window.addEventListener('popstate', onRouteChange);
+  addRootListener(window, 'hashchange', onRouteChange);
+  addRootListener(window, 'popstate', onRouteChange);
 
   function isMotionRelevantToPins(target) {
     if (!pinEntries.length || !target || target === host) return false;
@@ -2022,36 +2489,46 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   function onMotionEnd(ev) {
     if (isMotionRelevantToPins(ev.target)) scheduleReposition();
   }
-  document.addEventListener('transitionrun', onMotionStart, true);
-  document.addEventListener('transitionstart', onMotionStart, true);
-  document.addEventListener('transitionend', onMotionEnd, true);
-  document.addEventListener('transitioncancel', onMotionEnd, true);
-  document.addEventListener('animationstart', onMotionStart, true);
-  document.addEventListener('animationend', onMotionEnd, true);
-  document.addEventListener('animationcancel', onMotionEnd, true);
+  addRootListener(document, 'transitionrun', onMotionStart, true);
+  addRootListener(document, 'transitionstart', onMotionStart, true);
+  addRootListener(document, 'transitionend', onMotionEnd, true);
+  addRootListener(document, 'transitioncancel', onMotionEnd, true);
+  addRootListener(document, 'animationstart', onMotionStart, true);
+  addRootListener(document, 'animationend', onMotionEnd, true);
+  addRootListener(document, 'animationcancel', onMotionEnd, true);
 
   try {
     var origPush = history.pushState;
-    history.pushState = function() {
+    var wrappedPush = function() {
       var r = origPush.apply(this, arguments);
-      onRouteChange();
+      if (isProtoRoot) onRouteChange();
       return r;
     };
+    history.pushState = wrappedPush;
     var origReplace = history.replaceState;
-    history.replaceState = function() {
+    var wrappedReplace = function() {
       var r = origReplace.apply(this, arguments);
-      onRouteChange();
+      if (isProtoRoot) onRouteChange();
       return r;
     };
+    history.replaceState = wrappedReplace;
+    rootCleanups.push(function() {
+      try {
+        if (history.pushState === wrappedPush) history.pushState = origPush;
+        if (history.replaceState === wrappedReplace) history.replaceState = origReplace;
+      } catch (e) {}
+    });
   } catch (e) {}
 
+  var domObs = null;
   function observeBody() {
+    if (!isProtoRoot) return;
     if (typeof ResizeObserver === 'function' && document.body) {
       anchorResizeObs = new ResizeObserver(scheduleReposition);
       anchorResizeObs.observe(document.body);
     }
     if (typeof MutationObserver === 'function' && document.body) {
-      var domObs = new MutationObserver(function() {
+      domObs = new MutationObserver(function() {
         domVersion++;
         scheduleReposition();
       });
@@ -2064,7 +2541,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     }
   }
   if (document.body) observeBody();
-  else document.addEventListener('DOMContentLoaded', observeBody, {once:true});
+  else addRootListener(document, 'DOMContentLoaded', observeBody, {once:true});
 
   var hoverHideTimer = null;
   function hideHoverBox() {
@@ -2129,7 +2606,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   // Capture-phase prototype inspection: keeps native page & table scroll working even in pinMode!
-  document.addEventListener('mousemove', function(e) {
+  addRootListener(document, 'mousemove', function(e) {
     if (!pinMode) {
       hideHoverBox();
       return;
@@ -2143,28 +2620,28 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
     showHoverBoxForElement(target, 0);
   }, true);
 
-  document.addEventListener('mouseleave', function() {
+  addRootListener(document, 'mouseleave', function() {
     hideHoverBox();
   });
 
   // Distinguish finger scroll (> 10px drag) from tap in pinMode without blocking native scroll
   var pinPointerDown = null;
-  document.addEventListener('pointerdown', function(e) {
+  addRootListener(document, 'pointerdown', function(e) {
     if (!pinMode || isEventInsideHost(e)) return;
     pinPointerDown = { x: e.clientX, y: e.clientY, pointerType: e.pointerType || 'mouse', moved: false };
   }, true);
-  document.addEventListener('pointermove', function(e) {
+  addRootListener(document, 'pointermove', function(e) {
     if (!pinPointerDown) return;
     var dx = e.clientX - pinPointerDown.x;
     var dy = e.clientY - pinPointerDown.y;
     if (dx * dx + dy * dy > 100) pinPointerDown.moved = true;
   }, true);
-  document.addEventListener('pointercancel', function() {
+  addRootListener(document, 'pointercancel', function() {
     pinPointerDown = null;
   }, true);
 
   var activeComposer = null;
-  document.addEventListener('click', function(e) {
+  addRootListener(document, 'click', function(e) {
     if (!pinMode || isEventInsideHost(e)) return;
 
     var isTouchDrop = isCompactViewport();
@@ -2276,6 +2753,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
 
   function setPinMode(next) {
     pinMode = Boolean(next);
+    ovState.pinMode = pinMode;
     pinLayer.classList.toggle('active', pinMode);
     if (document.documentElement && document.documentElement.style) {
       document.documentElement.style.cursor = pinMode ? 'crosshair' : '';
@@ -2357,11 +2835,11 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
-    window.visualViewport.addEventListener('resize', syncVisualViewport);
-    window.visualViewport.addEventListener('scroll', syncVisualViewport);
+    addRootListener(window.visualViewport, 'resize', syncVisualViewport);
+    addRootListener(window.visualViewport, 'scroll', syncVisualViewport);
   }
 
-  window.addEventListener('keydown', function(ev) {
+  addRootListener(window, 'keydown', function(ev) {
     if (ev.key === 'Escape') {
       closeActivePin();
       if (prdDrawer) setPrdDrawer(false);
@@ -2472,6 +2950,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   function aiText(zh, en) { return lang === 'zh' ? zh : en; }
 
   function showOverlayToast(text) {
+    if (!shadow) return;
     var existing = shadow.querySelector('.ov-toast');
     if (existing) existing.remove();
     var el = document.createElement('div');
@@ -2908,7 +3387,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       aiSend(q);
     });
 
-    window.addEventListener('keydown', function(ev) {
+    addRootListener(window, 'keydown', function(ev) {
+      if (!isProtoRoot) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === 'j') {
         ev.preventDefault();
         setAiBarVisible(true);
@@ -2919,11 +3399,11 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       }
     });
   }
-  if (forcedBrand && !isClean && (!isTopFrame || isEmbed)) {
+  if (isProtoRoot && forcedBrand && !isClean && (!isTopFrame || isEmbed)) {
     var brand = document.createElement('div');
     brand.className = 'dock'; brand.textContent = 'Lingo AI'; shadow.appendChild(brand);
   }
-  if (isTopFrame && !isClean && !isEmbed) {
+  if (isProtoRoot && isTopFrame && !isClean && !isEmbed) {
     var gemSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.2 19.8 8.4 17 19.6 12 22 7 19.6 4.2 8.4 12 2.2Z" fill="#10B981"/><path d="M12 2.2 16.2 9.4 12 13.8 7.8 9.4 12 2.2Z" fill="#A7F3D0" fill-opacity="0.85"/></svg>';
     var dock = document.createElement('div');
     dock.className = shareToolbar ? 'dock' : 'dock dock-badge-only';
@@ -2939,8 +3419,9 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
       });
     });
   } else {
-    if (isEmbed && window.parent !== window && parentTarget) {
-      window.addEventListener('keydown', function(ev) {
+    if (isProtoRoot && isEmbed && window.parent !== window && parentTarget) {
+      addRootListener(window, 'keydown', function(ev) {
+        if (!isProtoRoot || !isEmbed) return;
         if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === 'j') {
           ev.preventDefault();
           window.parent.postMessage({ type: 'LINGO_OPEN_REVIEW' }, parentTarget);
@@ -2950,8 +3431,8 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   syncPinSheetDockOffset();
-  window.addEventListener('message', function(ev) {
-    if (!isEmbed || window.parent === window) return;
+  addRootListener(window, 'message', function(ev) {
+    if (!isProtoRoot || !isEmbed || window.parent === window) return;
     if (ev.source !== window.parent || !(ev.origin === parentOrigin && parentOrigin || !opaqueOrigin && ev.origin === window.location.origin)) return;
     if (!ev.data || typeof ev.data !== 'object') return;
     if (ev.data.type === 'LINGO_SET_PIN_MODE' && typeof ev.data.enabled === 'boolean') {
@@ -2964,6 +3445,7 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   });
 
   function mountHost() {
+    if (!isProtoRoot) return;
     if (!document.documentElement.contains(host)) {
       document.documentElement.appendChild(host);
     }
@@ -2971,20 +3453,24 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
   mountHost();
 
   // Anti-tamper MutationObserver keeps watermark & host intact
-  if (watermarkOn || forcedBrand) {
+  var guardObserver = null;
+  var repairTimer = null;
+  if (isProtoRoot && (watermarkOn || forcedBrand)) {
     var guardedStyle = 'all:initial!important;position:fixed!important;inset:0!important;transform:none!important;clip-path:none!important;filter:none!important;z-index:2147483646!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:none!important;';
     host.style.cssText = guardedStyle;
     guardedStyle = host.style.cssText;
     function repairHost() {
+      if (!isProtoRoot) return;
       if (host.parentNode !== document.documentElement) document.documentElement.appendChild(host);
       if (host.hasAttribute('hidden')) host.removeAttribute('hidden');
       if (host.hasAttribute('class')) host.removeAttribute('class');
       if (host.style.cssText !== guardedStyle) host.style.cssText = guardedStyle;
     }
-    var obs = new MutationObserver(repairHost);
-    obs.observe(document.documentElement, { childList: true });
-    obs.observe(host, { attributes: true, attributeFilter: ['style','class','hidden'] });
-    setInterval(function() {
+    guardObserver = new MutationObserver(repairHost);
+    guardObserver.observe(document.documentElement, { childList: true });
+    guardObserver.observe(host, { attributes: true, attributeFilter: ['style','class','hidden'] });
+    repairTimer = setInterval(function() {
+      if (!isProtoRoot) return;
       repairHost();
       var css = window.getComputedStyle(host);
       if (css.display !== 'block' || css.visibility !== 'visible' || css.opacity !== '1' || css.position !== 'fixed' ||
@@ -2992,11 +3478,33 @@ const OVERLAY_SCRIPT_SOURCE = `(function() {
           [css.top,css.right,css.bottom,css.left].some(function(edge) { return edge !== '0px'; })) host.style.cssText = guardedStyle;
     }, guardIntervalMs);
   }
+
+  rootUiCleanup = function() {
+    if (repairTimer && typeof clearInterval === 'function') { clearInterval(repairTimer); repairTimer = null; }
+    if (guardObserver && typeof guardObserver.disconnect === 'function') { guardObserver.disconnect(); guardObserver = null; }
+    if (domObs && typeof domObs.disconnect === 'function') { domObs.disconnect(); domObs = null; }
+    if (anchorResizeObs && typeof anchorResizeObs.disconnect === 'function') { anchorResizeObs.disconnect(); anchorResizeObs = null; }
+    if (heartbeatTimer && typeof clearInterval === 'function') { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (ovToastTimer) { clearTimeout(ovToastTimer); ovToastTimer = null; }
+    if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
+    while (rootCleanups.length) {
+      var fn = rootCleanups.pop();
+      try { if (typeof fn === 'function') fn(); } catch (e) {}
+    }
+    setPinMode(false);
+    if (host && host.parentNode && typeof host.parentNode.removeChild === 'function') {
+      host.parentNode.removeChild(host);
+    } else if (host && typeof host.remove === 'function') {
+      host.remove();
+    }
+    shadow = null;
+  };
+  if (!isProtoRoot) teardownRootUi();
 })();`;
 
 const OVERLAY_SCRIPT_BUFFER = Buffer.from(OVERLAY_SCRIPT_SOURCE, 'utf8');
 const OVERLAY_SCRIPT_GZIP = zlib.gzipSync(OVERLAY_SCRIPT_BUFFER, { level: 9 });
-const OVERLAY_SCRIPT_HASH = crypto.createHash('sha256').update(OVERLAY_SCRIPT_BUFFER).digest('hex').slice(0, 12);
+export const OVERLAY_SCRIPT_HASH = crypto.createHash('sha256').update(OVERLAY_SCRIPT_BUFFER).digest('hex').slice(0, 12);
 const OVERLAY_SCRIPT_ETAG_RAW = `"${OVERLAY_SCRIPT_HASH}"`;
 const OVERLAY_SCRIPT_ETAG_GZIP = `"${OVERLAY_SCRIPT_HASH}-gz"`;
 
@@ -3230,7 +3738,7 @@ async function servePrototypeFile(
     };
     const inlineBootScript = visitorCapToken
       ? ''
-      : `<script>(function(){var s=document.currentScript;try{var cfg=Object.assign(${safeJson(bootPayload)},{nativeFetch:typeof window.fetch==='function'?window.fetch.bind(window):null});Object.defineProperty(window,'__lingoOverlayBoot',{value:Object.freeze(cfg),writable:false,configurable:false,enumerable:false});}catch(e){}try{Object.defineProperty(window,'__LINGO_OVERLAY_MOUNTED__',{value:true,writable:false,configurable:false});}catch(e){}if(s&&s.parentNode)s.parentNode.removeChild(s);})();</script>`;
+      : `<script>(function(){var s=document.currentScript;try{var cfg=Object.assign(${safeJson(bootPayload)},{nativeFetch:typeof window.fetch==='function'?window.fetch.bind(window):null});Object.defineProperty(window,'__lingoOverlayBoot',{value:Object.freeze(cfg),writable:false,configurable:false,enumerable:false});}catch(e){}try{Object.defineProperty(window,'__LINGO_OVERLAY_MOUNTED__',{value:true,writable:false,configurable:false});}catch(e){}try{Object.defineProperty(window,'__LINGO_PROTO_SLUG__',{value:${safeJson(String(project.slug))},writable:false,configurable:false});}catch(e){}try{Object.defineProperty(window,'__LINGO_OVERLAY_VERSION__',{value:${safeJson(OVERLAY_PROTOCOL_VERSION)},writable:false,configurable:false});}catch(e){}if(s&&s.parentNode)s.parentNode.removeChild(s);})();</script>`;
     const overlayAttrs = visitorCapToken
       ? ` onerror="this.removeAttribute('data-visitor-token')"`
       : ' defer';

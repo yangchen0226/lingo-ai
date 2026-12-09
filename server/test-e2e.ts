@@ -484,6 +484,98 @@ async function verifyLegacyUserMigration() {
   }
 }
 
+async function directUploadRegression(base:string) {
+  const {getDb}=await import('./db'), db=await getDb();
+  const {signAuthToken}=await import('./auth'), {hashToken}=await import('./pat');
+  const {flushCache}=await import('./configService');
+  const owner=crypto.randomUUID(), patId=crypto.randomUUID(), pat='lgp_'+crypto.randomBytes(36).toString('base64url');
+  await db.run('INSERT INTO users(id,nickname,created_at,last_login_at) VALUES(?,?,?,?)',[owner,'Upload test',Date.now(),Date.now()]);
+  await db.run('INSERT INTO user_api_tokens(id,user_id,name,token_prefix,token_hash,created_at) VALUES(?,?,?,?,?,?)',[patId,owner,'Upload test',pat.slice(0,10),hashToken(pat),Date.now()]);
+  const bearer=(key:string)=>({Authorization:`Bearer ${key}`});
+  async function prepare(args:Record<string,unknown>={},key=pat) {
+    const response=await fetch(`${base}/mcp`,{method:'POST',headers:{...bearer(key),'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'lingo_prepare_upload',arguments:args}})});
+    const reply=await response.json() as any;
+    assert.ok(reply.result,JSON.stringify(reply)); return reply.result.structuredContent;
+  }
+  const zip=new AdmZip(); zip.addFile('首页复刻版/index.html',Buffer.from('<title>上传测试</title>'));
+  for(const name of ['.DS_Store','__MACOSX/sidecar','.~lock.test#','report.docx','x.py','x.command','.claude/launch.json','node_modules/x.js','.env','INDEX.HTML','empty.css']) zip.addFile(`首页复刻版/${name}`,Buffer.alloc(0));
+  zip.addFile('首页复刻版/random.png',crypto.randomBytes(3*2**20));
+  const bytes=zip.toBuffer();
+  for(let cursor=bytes.readUInt32LE(bytes.length-6);bytes.readUInt32LE(cursor)===0x02014b50;) {
+    bytes.writeUInt16LE(8,cursor+8);bytes.writeUInt16LE(8,bytes.readUInt32LE(cursor+42)+6);
+    cursor+=46+bytes.readUInt16LE(cursor+28)+bytes.readUInt16LE(cursor+30)+bytes.readUInt16LE(cursor+32);
+  }
+  const upload=(key:string,body:any=bytes,headers:Record<string,string>={'Content-Type':'application/zip'})=>fetch(`${base}/api/mcp/upload`,{method:'POST',headers:{...bearer(key),...headers},body});
+  const verify=async(response:Response,status=200,code?:string)=>{const result=await response.json() as any;assert.strictEqual(response.status,status,JSON.stringify(result));if(code) assert.strictEqual(result.error,code);return result;};
+  assert.strictEqual((await prepare({filename:'bad.txt'})).error,'INVALID_ARGUMENTS');
+  assert.strictEqual((await prepare({sizeBytes:4*2**30})).error,'PACKAGE_TOO_LARGE');
+  const first=await prepare({shareToolbarEnabled:false,shareAiChatEnabled:false,sizeBytes:bytes.length});
+  assert.match(first.uploadId,/^lup_[\w-]{43}$/); assert.strictEqual(first.uploadUrl,`${base}/api/mcp/upload`);
+  const responses=await Promise.all([upload(first.uploadId),upload(first.uploadId)]);
+  await verify(responses.find(response=>response.status===409)!,409,'UPLOAD_TICKET_USED');
+  const created=await verify(responses.find(response=>response.status===200)!);
+  assert.strictEqual(created.entryFile.toLowerCase(),'index.html'); assert.strictEqual(created.ignoredCount,3);assert.strictEqual(created.skippedCount,7);
+  assert.deepStrictEqual(new Set(created.skippedFiles.map((file:any)=>file.reason)),new Set(['blocked_dir','blocked_filename','hidden_path','blocked_extension','duplicate_path']));
+  assert.deepStrictEqual([created.shareToolbarEnabled,created.shareAiChatEnabled],[false,false]);
+  const {__maxChunkBytes,decodeEntryName}=await import('./zipStream');assert.ok(__maxChunkBytes>0 && __maxChunkBytes<=65536);
+  assert.strictEqual(decodeEntryName(Buffer.from('cad7d2b32e68746d6c','hex'),0),'首页.html');
+  const target={projectId:created.projectId};
+  const second=await prepare({...target,shareToolbarEnabled:true,shareAiChatEnabled:true});
+  const form=new FormData();form.append('file',new Blob(['<title>Update</title>']),'update.htm');
+  const updated=await verify(await upload(second.uploadId,form,{}));
+  assert.deepStrictEqual([updated.version,updated.isNewProject,updated.shareToolbarEnabled,updated.shareAiChatEnabled],[2,false,true,true]);
+  const third=await prepare({slug:created.slug,filename:'page.html'});
+  // Omitted Content-Type (curl default application/x-www-form-urlencoded) >100KB returns 415 without burning the ticket
+  await verify(await upload(third.uploadId,Buffer.alloc(150*1024,0x61),{'Content-Type':'application/x-www-form-urlencoded'}),415,'UNSUPPORTED_MEDIA_TYPE');
+  const {CONFIG_REGISTRY}=await import('./configRegistry');
+  const {getConfigValue}=await import('./configService');
+  assert.strictEqual(CONFIG_REGISTRY.filter(c=>c.key==='upload.parse_timeout_ms').length,1);
+  assert.strictEqual(await getConfigValue<number>('upload.parse_timeout_ms'),60000);
+  const preserved=await verify(await upload(third.uploadId,Buffer.from('<title>Third</title>')));
+  assert.deepStrictEqual([preserved.shareUrl,preserved.version,preserved.shareToolbarEnabled,preserved.shareAiChatEnabled],[created.shareUrl,3,true,true]);
+  const expired=await prepare(target);await db.run('UPDATE mcp_upload_tickets SET expires_at=0 WHERE token_hash=?',[hashToken(expired.uploadId)]);
+  await verify(await upload(expired.uploadId,'x'),410,'UPLOAD_TICKET_EXPIRED');await verify(await upload('lup_unknown','x'),404,'UPLOAD_TICKET_NOT_FOUND');
+  await verify(await upload(pat,'x'),403,'PAT_PATH_FORBIDDEN');
+  const small=await prepare(target);await db.run('UPDATE mcp_upload_tickets SET max_bytes=1 WHERE token_hash=?',[hashToken(small.uploadId)]);
+  const chunks=new ReadableStream({start(controller){controller.enqueue(Buffer.from('a'));controller.enqueue(Buffer.from('b'));controller.close();}});
+  await verify(await fetch(`${base}/api/mcp/upload`,{method:'POST',headers:{...bearer(small.uploadId),'Content-Type':'application/octet-stream'},body:chunks,duplex:'half'} as any),413,'PACKAGE_TOO_LARGE');
+  const paused=await prepare(target);
+  await db.run("INSERT INTO system_configs(config_key,value_text,value_type,updated_at) VALUES('site.maintenance_enabled','true','boolean',?)",[Date.now()]);flushCache();
+  try {await verify(await upload(paused.uploadId,'x'),503,'MAINTENANCE');assert.strictEqual((await prepare(target)).error,'MAINTENANCE');}
+  finally {await db.run("DELETE FROM system_configs WHERE config_key='site.maintenance_enabled'");flushCache();}
+  const revoked=await prepare(target), jwtTicket=await prepare(target,signAuthToken(owner));
+  await db.run('UPDATE user_api_tokens SET revoked_at=? WHERE id=?',[Date.now(),patId]);
+  await verify(await upload(revoked.uploadId,'x'),401,'UPLOAD_TICKET_REVOKED');
+  await db.run('UPDATE users SET token_version=token_version+1 WHERE id=?',[owner]);
+  await verify(await upload(jwtTicket.uploadId,'x'),401,'UPLOAD_TICKET_REVOKED');
+  assert.deepStrictEqual(fs.readdirSync(path.join(testDataDir,'storage','.ingest')),[]);
+  const {extractAndAnalyzeUpload}=await import('./zipEngine');
+  const fixture=new AdmZip();fixture.addFile('root/index.html',Buffer.from('<title>Static</title>'));
+  const extract=(data:Buffer)=>extractAndAnalyzeUpload(data,'fixture.zip',path.join(testDataDir,crypto.randomUUID()));
+  const gb=Buffer.from(fixture.toBuffer()), central=gb.readUInt32LE(gb.length-6);
+  gb.writeUInt16LE(0,central+8);gb.writeUInt16LE(0,6);
+  Buffer.from('cad7d2b3','hex').copy(gb,central+46);Buffer.from('cad7d2b3','hex').copy(gb,30);
+  assert.strictEqual((await extract(gb)).entryFile,'index.html');
+  const legacy=fixture.toBuffer(), end=legacy.length-22, extra=Buffer.alloc(28), wide=Buffer.alloc(56), locator=Buffer.alloc(20), footer=Buffer.from(legacy.subarray(end));
+  const descriptor=Buffer.from(legacy.subarray(central,end));extra.writeUInt16LE(1);extra.writeUInt16LE(24,2);
+  for(const [index,field] of [24,20,42].entries()){extra.writeBigUInt64LE(BigInt(descriptor.readUInt32LE(field)),4+8*index);descriptor.writeUInt32LE(0xffffffff,field);}
+  const extraAt=46+descriptor.readUInt16LE(28);descriptor.writeUInt16LE(descriptor.readUInt16LE(30)+extra.length,30);
+  wide.writeUInt32LE(0x06064b50);wide.writeBigUInt64LE(44n,4);wide.writeBigUInt64LE(1n,24);wide.writeBigUInt64LE(1n,32);wide.writeBigUInt64LE(BigInt(descriptor.length+extra.length),40);wide.writeBigUInt64LE(BigInt(central),48);
+  locator.writeUInt32LE(0x07064b50);locator.writeBigUInt64LE(BigInt(end+extra.length),8);locator.writeUInt32LE(1,16);footer.fill(255,8,20);
+  assert.strictEqual((await extract(Buffer.concat([legacy.subarray(0,central),descriptor.subarray(0,extraAt),extra,descriptor.subarray(extraAt),wide,locator,footer]))).entryFile,'index.html');
+  for(const [code,change] of [
+    ['ARCHIVE_PATH_TRAVERSAL',(data:Buffer,at:number)=>data.write('../x',at+46)],
+    ['ARCHIVE_SYMLINK',(data:Buffer,at:number)=>data.writeUInt32LE(0xa0000000,at+38)],
+    ['INVALID_ARCHIVE',(data:Buffer,at:number)=>data.writeUInt16LE(1,at+8)]
+  ] as const) {const data=Buffer.from(fixture.toBuffer());change(data,data.readUInt32LE(data.length-6));await assert.rejects(extract(data),new RegExp(code));}
+  const skipped=new AdmZip();skipped.addFile('report.docx',Buffer.from('x'));await assert.rejects(extract(skipped.toBuffer()),/NO_VALID_STATIC_FILES/);
+  const ratio=new AdmZip();ratio.addFile('page.html',Buffer.alloc(70000));await assert.rejects(extract(ratio.toBuffer()),/ARCHIVE_COMPRESSION_RATIO/);
+  await db.run("INSERT INTO system_configs(config_key,value_text,value_type,updated_at) VALUES('upload.max_zip_files','10','number',?)",[Date.now()]);flushCache();
+  try {for(let index=0;index<10;index++) fixture.addFile(`${index}.css`,Buffer.alloc(0));await assert.rejects(extract(fixture.toBuffer()),/TOO_MANY_FILES_IN_ARCHIVE/);}
+  finally {await db.run("DELETE FROM system_configs WHERE config_key='upload.max_zip_files'");flushCache();}
+  console.log('  ✓ Direct raw/multipart uploads, ticket lifecycle, ZIP decoding, skip report, chunk bounds and rejection policies');
+}
+
 async function runE2E() {
   fs.rmSync(testDataDir, { recursive: true, force: true });
   const { createApp } = await import('./index');
@@ -505,6 +597,7 @@ async function runE2E() {
     assert.strictEqual(health.dbEngine, 'sqlite');
     await requirementRegression();
     await zipRegression();
+    await directUploadRegression(baseUrl);
     console.log('  ✓ 1. Health check & SQLite persistence initialized');
 
     // 2. Unauthenticated user uploads a .zip package -> receives stagingToken
@@ -530,6 +623,8 @@ async function runE2E() {
     assert.strictEqual(stageData.requiresAuth, true);
     assert.ok(stageData.stagingToken, 'stagingToken should be issued for guest upload');
     assert.strictEqual(stageData.summary.pageCount, 2);
+    assert.deepStrictEqual(stageData.skippedFiles,[]);
+    assert.deepStrictEqual(fs.readdirSync(path.join(testDataDir,'storage','.ingest')),[]);
     console.log('  ✓ 2. Guest .zip upload staged safely -> triggers Lingo AI Main Login flow');
 
     const userEmail = 'owner@example.com';
@@ -1391,6 +1486,7 @@ async function runE2E() {
       body: fdBad
     });
     assert.strictEqual(badZipRes.status, 400);
+    assert.deepStrictEqual(fs.readdirSync(path.join(testDataDir,'storage','.ingest')),[]);
     const badZipBody = (await badZipRes.json()) as any;
     assert.ok(badZipBody.error && badZipBody.message, 'Archive failures must return structured JSON');
     console.log('  ✓ 13. Malformed JSON, unknown API route & corrupt archive error handlers verified');
@@ -1423,7 +1519,7 @@ async function runE2E() {
     assert.strictEqual((await overlayHead.arrayBuffer()).byteLength, 0);
     const overlayJs = await overlayRes.text();
     new vm.Script(overlayJs, { filename: '__lingo_overlay.js' });
-    assert.ok(overlayJs.includes('parentHasOverlay'), 'Overlay must dedupe nested iframes');
+    assert.ok(overlayJs.includes('parentHasOverlay') || (overlayJs.includes('findProtoRoot') && overlayJs.includes('isSameProtoAncestor')), 'Overlay must dedupe nested iframes');
     assert.ok(overlayJs.includes('buildStableSelector'), 'Overlay must compute stable DOM anchor selectors');
     assert.ok(overlayJs.includes('resolveAnchorElement'), 'Overlay must resolve DOM anchors dynamically');
     assert.ok(overlayJs.includes('isPointClippedByAncestors'), 'Overlay must hide pins scrolled out of clipping containers');
@@ -2712,10 +2808,10 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   assert.deepStrictEqual((await checked(await post(rpc('ping'),jwt))).result,{});
   const notice = {jsonrpc:'2.0',method:'notifications/initialized'};
   for (const body of [notice,[notice,notice]]) { const response=await post(body); assert.strictEqual(response.status,202); assert.strictEqual(await response.text(),''); }
-  const names = ['list_projects','get_project','list_files','pull_prototype','pull_shared_source','push_prototype','update_project_settings'].map(name=>`lingo_${name}`);
+  const names = ['list_projects','get_project','list_files','pull_prototype','pull_shared_source','prepare_upload','push_prototype','update_project_settings'].map(name=>`lingo_${name}`);
   const defs = (await checked(await post(rpc('tools/list')))).result.tools;
   assert.deepStrictEqual(defs.map((item:any)=>item.name),names);
-  assert.deepStrictEqual(defs.map((item:any)=>item.annotations.readOnlyHint),[true,true,true,true,true,false,false]);
+  assert.deepStrictEqual(defs.map((item:any)=>item.annotations.readOnlyHint),[true,true,true,true,true,false,false,false]);
   assert.deepStrictEqual(defs.at(-1).annotations,{readOnlyHint:false,destructiveHint:false,idempotentHint:true});
   assert.strictEqual(defs.at(-1).inputSchema.additionalProperties,false);
   const batch = await checked(await post([rpc('ping'),notice,rpc('unknown')]));
@@ -2935,7 +3031,7 @@ async function verifyMcpKit(base: string, token: string, revokedToken: string, s
   assert.strictEqual(manifest.mcpUrl, `${base}/mcp`);
   assert.strictEqual(manifest.downloadBaseUrl, base);
   assert.deepStrictEqual(manifest.protocolVersions, ['2024-11-05', '2025-03-26', '2025-06-18']);
-  assert.strictEqual(manifest.tools.length, 7);
+  assert.strictEqual(manifest.tools.length, 8);
   assert.match(manifest.skill.skillMdContent, /^---\nname: lingo-ai\ndescription: .+\n---\n/);
   assert.strictEqual(manifest.skill.downloadZipUrl, '/api/mcp-kit/download/skill');
   assert.strictEqual(manifest.skill.downloadMdUrl, '/api/mcp-kit/download/skill.md');

@@ -3,14 +3,13 @@ import path from 'path';
 import AdmZip from 'adm-zip';
 import * as cheerio from 'cheerio';
 import { Tokenizer } from 'htmlparser2';
-import { createHash } from 'crypto';
-import { inflateRaw } from 'zlib';
-import { promisify } from 'util';
+import { randomUUID } from 'crypto';
+import { CONFIG } from './config';
+import { checkDeadline, directory, extractEntry, sha256File } from './zipStream';
 import { getConfigValue } from './configService';
 import { getDb } from './db';
 import { deriveRequirements, GENERIC_FOLDER_NAMES } from './requirements';
 
-const inflate = promisify(inflateRaw);
 
 const ALLOWED_EXTENSIONS = new Set([
   '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.json',
@@ -50,7 +49,13 @@ export interface PageDomDigest {
   textSnippet: string;
 }
 
-export interface ExtractedPackageInfo {
+export interface SkipReport {
+  skippedFiles: {path:string;reason:string}[]; skippedCount:number; skippedTruncated:boolean; ignoredCount:number;
+}
+export function skipReport({skippedFiles=[],skippedCount=0,skippedTruncated=false,ignoredCount=0}:Partial<SkipReport>={}):SkipReport {
+  return {skippedFiles,skippedCount,skippedTruncated,ignoredCount};
+}
+export interface ExtractedPackageInfo extends SkipReport {
   archiveSha256: string;
   riskScore: number;
   scanStatus: 'clean' | 'flagged';
@@ -66,28 +71,15 @@ export interface ExtractedPackageInfo {
   domDigest: PageDomDigest[];
 }
 
-function isSafeEntryPath(entryName: string, extensions: Set<string>, blocked: Set<string>): string | null {
-  const normalized = entryName.replace(/\\/g, '/');
-  if (!normalized || normalized.includes('\0')) return null;
-  const parts = normalized.split('/');
-  for (const p of parts) {
-    if (!p || p === '.' || p === '..' || blocked.has(p.toLowerCase()) || p.includes(':')) return null;
-    if (p.startsWith('.') && p !== '.well-known') return null;
-  }
-  const ext = path.extname(normalized).toLowerCase();
-  if (!extensions.has(ext)) return null;
-  return parts.join('/');
-}
-
 /**
  * Unwraps single nested root folders if user zipped a wrapper folder (e.g. my-proto/index.html -> index.html)
  */
 function unwrapNestedSingleFolder(destDir: string) {
   for (let depth = 0; depth < 3; depth++) {
-    const items = fs.readdirSync(destDir).filter(name => !name.startsWith('.'));
-    if (items.length === 1) {
+    const items = fs.readdirSync(destDir);
+    if (items.length === 1 && !/^[.]|[:\\/\x00-\x1f]/.test(items[0])) {
       const onlyPath = path.join(destDir, items[0]);
-      if (fs.statSync(onlyPath).isDirectory()) {
+      if (fs.lstatSync(onlyPath).isDirectory()) {
         const subItems = fs.readdirSync(onlyPath);
         const tempMoveDir = `${destDir}__unwrap_${depth}`;
         fs.renameSync(onlyPath, tempMoveDir);
@@ -135,7 +127,20 @@ export async function extractAndAnalyzeUpload(
   originalFilename: string,
   destDir: string
 ): Promise<ExtractedPackageInfo> {
-  const archiveSha256 = createHash('sha256').update(fileBuffer).digest('hex');
+  const ingest = path.join(CONFIG.STORAGE_DIR,'.ingest');
+  await fs.promises.mkdir(ingest,{recursive:true,mode:0o700});
+  const tmp = path.join(ingest,randomUUID());
+  try {
+    await fs.promises.writeFile(tmp,fileBuffer,{flag:'wx',mode:0o600});
+    return await extractAndAnalyzeFile(tmp,originalFilename,destDir);
+  } finally { await fs.promises.rm(tmp,{force:true}); }
+}
+
+export async function extractAndAnalyzeFile(filePath:string, originalFilename:string, destDir:string):Promise<ExtractedPackageInfo> {
+  const deadline = Date.now()+await getConfigValue<number>('upload.parse_timeout_ms');
+  const archiveSha256 = await sha256File(filePath,deadline);
+  const archiveBytes = (await fs.promises.stat(filePath)).size;
+  const report = skipReport(), limit = await getConfigValue<number>('upload.skipped_report_limit');
   const db = await getDb();
   const blacklist = await db.query<{kind:string;value:string}>(`SELECT kind,value FROM risk_blacklists WHERE expires_at IS NULL OR expires_at > ?`, [Date.now()]);
   if (blacklist.some(item => item.kind === 'hash' && item.value.toLowerCase() === archiveSha256)) throw new Error('ARCHIVE_HASH_BLOCKED');
@@ -153,9 +158,7 @@ export async function extractAndAnalyzeUpload(
   const scanDetail = new Set<string>();
   const words = [...keywords, ...blacklist.filter(item => item.kind === 'keyword').map(item => item.value)].filter(Boolean).map(word => word.toLowerCase());
   const hosts = new Set([...domains, ...blacklist.filter(item => item.kind === 'domain').map(item => item.value)].map(host => host.toLowerCase()));
-  function scan(name:string, data:Buffer) {
-    if (!/\.(?:html?|[cm]?js)$/i.test(name)) return;
-    const text = data.toString('utf8').toLowerCase();
+  function scan(text:string) {
     if (words.some(word => text.includes(word))) scanDetail.add('blacklisted_keyword');
     if (/coinhive|cryptonight|stratum\+tcp|webminepool/.test(text)) scanDetail.add('mining_signature');
     for (const match of text.matchAll(/(?:https?:)?\/\/([a-z0-9.-]{1,253})/g)) {
@@ -173,70 +176,43 @@ export async function extractAndAnalyzeUpload(
 
   if (lowerName.endsWith('.html') || lowerName.endsWith('.htm')) {
     if (!extensions.has(path.extname(lowerName))) throw new Error('UNSUPPORTED_FORMAT');
-    if (fileBuffer.length > Math.min(single, total)) {
+    if (archiveBytes > Math.min(single, total)) {
       throw new Error('FILE_TOO_LARGE');
     }
-    fs.writeFileSync(path.join(destDir, 'index.html'), fileBuffer);
-    scan('index.html', fileBuffer);
-    totalBytes = fileBuffer.length;
+    await fs.promises.copyFile(filePath,path.join(destDir,'index.html'),fs.constants.COPYFILE_EXCL);
+    totalBytes = archiveBytes;
     fileCount = 1;
   } else if (lowerName.endsWith('.zip')) {
-    let zip: AdmZip;
+    const file=await fs.promises.open(filePath,'r');
     try {
-      const options = { readEntries:false, decoder:{
-        encode:(value:string) => Buffer.from(value),
-        decode:(value:Buffer) => {
-          if (value.length > length) throw new Error('ARCHIVE_PATH_LIMIT');
-          const decoded = value.toString();
-          if (decoded.replace(/[/\\]$/, '').split(/[/\\]/).length > depth) throw new Error('ARCHIVE_PATH_LIMIT');
-          return decoded;
-        }
-      } };
-      zip = new AdmZip(fileBuffer,options);
-    } catch {
-      fs.rmSync(destDir, { recursive: true, force: true });
-      throw new Error('INVALID_ARCHIVE');
-    }
-    if (zip.getEntryCount() > maxFiles) {
-      throw new Error('TOO_MANY_FILES_IN_ARCHIVE');
-    }
-    const entries = zip.getEntries();
-    const resolvedRoot = path.resolve(destDir);
-    for (const entry of entries) {
-      if (((entry.header.attr >>> 16) & 0o170000) === 0o120000) throw new Error('ARCHIVE_SYMLINK');
-      const name = entry.entryName.replace(/\\/g, '/').replace(/\/$/, '');
-      if (Buffer.byteLength(name) > length || name.split('/').length > depth) throw new Error('ARCHIVE_PATH_LIMIT');
-      if (entry.isDirectory || name.split('/').some(blockedName)) continue;
-      const safeRel = isSafeEntryPath(name, extensions, segments);
-      if (!safeRel) continue;
-      const {size, compressedSize, method} = entry.header;
-      if (size > single || size > total - totalBytes) throw new Error('ARCHIVE_UNZIPPED_TOO_LARGE');
-      if (size > 64 * 1024 && size / Math.max(compressedSize, 1) > ratio) throw new Error('ARCHIVE_COMPRESSION_RATIO');
-      if (![0,8].includes(method) || entry.header.flags & 1) throw new Error('INVALID_ARCHIVE');
-      const compressed = entry.getCompressedData();
-      if (compressed.length !== compressedSize) throw new Error('INVALID_ARCHIVE');
-      const data = method === 0 ? compressed : await inflate(compressed, {maxOutputLength: Math.max(1, size)});
-      if (data.length !== size || require('adm-zip/util').crc32(data) !== entry.header.crc) throw new Error('INVALID_ARCHIVE');
-      scan(safeRel, data);
-      totalBytes += data.length;
-      if (totalBytes > 1024 * 1024 && totalBytes / Math.max(fileBuffer.length,1) > ratio) throw new Error('ARCHIVE_COMPRESSION_RATIO');
-      fileCount += 1;
-      if (totalBytes > total) {
-        fs.rmSync(destDir, { recursive: true, force: true });
-        throw new Error('ARCHIVE_UNZIPPED_TOO_LARGE');
+      const archive=await directory(file,archiveBytes,Math.max(16000,maxFiles*8),deadline);
+      const seen=new Set<string>(), directories=new Set<string>();
+      let declared=0;
+      for(const entry of archive.entries) {
+        checkDeadline(deadline);
+        const name=entry.name.replace(/\\/g,'/'), key=name.toLowerCase(), parts=key.split('/'), base=parts.at(-1)!;
+        const type=(entry.attr>>>16)&0o170000;
+        if(name.endsWith('/') || type===0o040000 || parts.includes('__macosx') || /^(?:\._|~\$|\.~lock\..*#$|\.ds_store$|thumbs\.db$|desktop\.ini$|ehthumbs\.db$)/i.test(base)) { report.ignoredCount++; continue; }
+        if(/[\0:]/.test(name) || parts.some(part=>!part || part==='.' || part==='..')) throw new Error('ARCHIVE_PATH_TRAVERSAL');
+        if(type===0o120000) throw new Error('ARCHIVE_SYMLINK');
+        if(entry.flags&1 || ![0,8].includes(entry.method)) throw new Error('INVALID_ARCHIVE');
+        const parents=parts.length<=depth && Buffer.byteLength(name)<=length ? parts.slice(0,-1).map((_,index)=>parts.slice(0,index+1).join('/')) : [];
+        const reason=parts.some(part=>segments.has(part))?'blocked_dir':blockedName(base)?'blocked_filename':parts.some(part=>part.startsWith('.') && part!=='.well-known')?'hidden_path':
+          !extensions.has(path.posix.extname(base))?'blocked_extension':Buffer.byteLength(name)>length?'path_too_long':parts.length>depth?'path_too_deep':
+          seen.has(key)||directories.has(key)||parents.some(parent=>seen.has(parent))?'duplicate_path':null;
+        if(reason) { report.skippedCount++; if(report.skippedFiles.length<limit) report.skippedFiles.push({path:name,reason}); else report.skippedTruncated=true; continue; }
+        declared+=entry.size;
+        if(entry.size>single || declared>total) throw new Error('ARCHIVE_UNZIPPED_TOO_LARGE');
+        if((entry.size>65536 && entry.size>ratio*Math.max(1,entry.compressed)) || (declared>2**20 && declared>ratio*archiveBytes)) throw new Error('ARCHIVE_COMPRESSION_RATIO');
+        seen.add(key); parents.forEach(parent=>directories.add(parent));
+        if(++fileCount>maxFiles) throw new Error('TOO_MANY_FILES_IN_ARCHIVE');
+        const target=path.resolve(destDir,name);
+        if(!target.startsWith(path.resolve(destDir)+path.sep)) throw new Error('ARCHIVE_PATH_TRAVERSAL');
+        await fs.promises.mkdir(path.dirname(target),{recursive:true});
+        await extractEntry(file,entry,archive.offset,target,deadline);
+        totalBytes+=entry.size;
       }
-      if (fileCount > maxFiles) {
-        fs.rmSync(destDir, { recursive: true, force: true });
-        throw new Error('TOO_MANY_FILES_IN_ARCHIVE');
-      }
-
-      const targetPath = path.resolve(destDir, safeRel);
-      if (!targetPath.startsWith(resolvedRoot + path.sep)) {
-        continue;
-      }
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      fs.writeFileSync(targetPath, data, {flag: 'wx'});
-    }
+    } finally { await file.close(); }
 
     if (fileCount === 0) {
       fs.rmSync(destDir, { recursive: true, force: true });
@@ -247,13 +223,22 @@ export async function extractAndAnalyzeUpload(
     throw new Error('UNSUPPORTED_FORMAT');
   }
 
-  const analysis = analyzeHtmlPages(destDir, pages, single, elements);
+  const overlap=words.reduce((max,word)=>Math.max(max,word.length),270);
+  for(const name of collectAllFiles(destDir).filter(name=>/\.(?:html?|[cm]?js)$/i.test(name))) {
+    let carry='';
+    for await(const chunk of fs.createReadStream(path.join(destDir,name),{encoding:'utf8',highWaterMark:65536})) {
+      checkDeadline(deadline);
+      const text=carry+chunk.toLowerCase(); scan(text); carry=text.slice(-overlap);
+    }
+  }
+  const analysis = analyzeHtmlPages(destDir, pages, single, elements,deadline);
+  checkDeadline(deadline);
 
   return {
     archiveSha256, riskScore: Math.min(100, scanDetail.size * 65), scanStatus: scanDetail.size ? 'flagged' : 'clean', scanDetail: [...scanDetail],
     fileCount,
     totalBytes,
-    ...analysis
+    ...analysis,...report
   };
   } catch (error) {
     fs.rmSync(destDir, { recursive: true, force: true });
@@ -631,7 +616,7 @@ function folderKey(file: string) {
   return top && !GENERIC_FOLDER_NAMES.has(top.toLowerCase()) ? top : '';
 }
 
-function buildNavigationGraph(realRoot: string, files: string[], htmlFiles: string[], single: number, htmlLimit: number, maxNodes: number) {
+function buildNavigationGraph(realRoot: string, files: string[], htmlFiles: string[], single: number, htmlLimit: number, maxNodes: number, deadline:number) {
   const fileSet = new Set(files);
   const htmlSet = new Set(htmlFiles);
   const links = new Map<string, LinkMap>();
@@ -650,6 +635,7 @@ function buildNavigationGraph(realRoot: string, files: string[], htmlFiles: stri
     }
   };
   for (const owner of htmlFiles) {
+    checkDeadline(deadline);
     const raw = safeReadFilePrefix(realRoot, owner, htmlLimit);
     const page = pageNavigation(raw, owner, maxNodes, fileSet);
     const folder = folderKey(owner);
@@ -670,6 +656,7 @@ function buildNavigationGraph(realRoot: string, files: string[], htmlFiles: stri
   const priority = (pages: Set<string>) => Number(pages.has(entryFile)) + Number(pages.size > 1);
   const orderedScripts = [...owners].sort(([, left], [, right]) => priority(right) - priority(left) || right.size - left.size);
   for (const [file, pages] of orderedScripts.slice(0, 64)) {
+    checkDeadline(deadline);
     const script = scanNavigationScript(safeReadFilePrefix(realRoot, file, Math.min(single, 256 * 1024)));
     const groups = new Map<string, Set<string>>();
     for (const owner of pages) {
@@ -707,14 +694,14 @@ function buildNavigationGraph(realRoot: string, files: string[], htmlFiles: stri
   return { nodes, links, entryFile, flowEdges };
 }
 
-function analyzeHtmlPages(destDir: string, pages:number, single:number, elements:Record<string,number>): PackageAnalysis {
+function analyzeHtmlPages(destDir: string, pages:number, single:number, elements:Record<string,number>,deadline=Infinity): PackageAnalysis {
   const realRoot = analysisRoot(destDir);
   const files = collectAllFiles(realRoot).sort();
   const htmlFiles = files.filter(file => /\.html?$/i.test(file));
   if (!htmlFiles.length) throw new Error('NO_HTML_ENTRY_FOUND');
   const htmlLimit = Math.min(single, elements.maxBytes ?? 2**20);
   const maxNodes = elements.maxNodes ?? 8000;
-  const graph = buildNavigationGraph(realRoot, files, htmlFiles, single, htmlLimit, maxNodes);
+  const graph = buildNavigationGraph(realRoot, files, htmlFiles, single, htmlLimit, maxNodes,deadline);
   const { entryFile } = graph;
   let selectedFiles: string[];
   if (htmlFiles.length <= pages) {
@@ -749,6 +736,7 @@ function analyzeHtmlPages(destDir: string, pages:number, single:number, elements
   const edges: PanoramaEdge[] = [];
 
   for (const relPath of orderedHtml) {
+    checkDeadline(deadline);
     const raw = boundedMarkup(safeReadFilePrefix(realRoot, relPath, htmlLimit), maxNodes);
     const $ = cheerio.load(raw);
     $('script, style, noscript').remove();

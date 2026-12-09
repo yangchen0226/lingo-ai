@@ -7,8 +7,9 @@ import type { AuthUser } from './auth';
 import { CONFIG } from './config';
 import { getConfigValue } from './configService';
 import { getDb } from './db';
-import { publishPrototypeBuffer } from './publishService';
-import { getUserEffectiveQuota } from './quotaService';
+import { publishPrototypeBuffer, PublishOutcome } from './publishService';
+import { checkDiskFreeze, getUserEffectiveQuota } from './quotaService';
+import { skipReport } from './zipEngine';
 import { consume, failureLockRemaining, registerFailure } from './rateLimit';
 import { hashToken } from './pat';
 import { authenticateShareProject, eligibleShareProject, parseShareRef, projectByShareHash, SHARE_KEY_RE, shareFailureKey, touchShareKeyUsed } from './sharePull';
@@ -60,7 +61,7 @@ export function storedZip(files: StoredFile[]) {
 
 type Args = Record<string, any>;
 type Connection = {scopes:string[]; baseUrl:string; ip:string};
-export type OwnerContext = Connection & {kind:'user'; user:AuthUser; tokenId?:string};
+export type OwnerContext = Connection & {kind:'user'; user:AuthUser & {token_version?:number}; tokenId?:string; patId?:string};
 export type ShareContext = Connection & {kind:'share_pull'; projectId:string; slug:string; keyHash:string; keyPrefix:string};
 export type McpContext = OwnerContext | ShareContext;
 type Schema = {type:string; properties?: Record<string,Schema>; additionalProperties?:boolean; minimum?:number; maximum?:number;
@@ -90,6 +91,7 @@ export const tools = [
   tool('lingo_list_files','List files in a project version, optionally by requirement or path prefix.',{...selector,version,requirementId:id,pathPrefix:string,limit:integer(1,2000,300)}),
   tool('lingo_pull_prototype','Read selected files or download a complete ZIP archive of your prototype.',{...selector,version,mode:{type:'string',enum:['files','archive'],default:'files'},paths:{type:'array',items:string,maxItems:200},requirementId:id,includeBinaryBase64:{...bool,default:false},maxTotalBytes:integer(1024,524288,204800)}),
   SHARE_PULL_TOOL,
+  tool('lingo_prepare_upload','Prepare a single-use direct upload. For ZIPs over a few MB use the returned curl command, not inline base64.',{...selector,...overlayFlags,name:string,changelog:{...string,maxLength:500},filename:{...string,maxLength:255},sizeBytes:integer(1,4*2**30)},false),
   tool('lingo_push_prototype','Publish exactly one of files, html, or zipBase64. Specify a project ID or slug for a new version at its permanent link.',{...selector,...overlayFlags,name:string,changelog:{...string,maxLength:500},files:{type:'array',items:{...object({path:id,content:string,encoding:{type:'string',enum:['utf8','base64']}}),required:['path','content']}},html:string,filename:string,zipBase64:string},false),
   tool('lingo_update_project_settings','Update share visibility, watermark, passcode, or expiry on an owned project without publishing a new version.',{...selector,...overlayFlags,watermarkEnabled:bool,watermarkText:{...string,minLength:1,maxLength:80},passcodeEnabled:bool,passcode:{...string,minLength:4,maxLength:12},expiryDays:{type:'integer',enum:[0,7,30]}},false,true)
 ];
@@ -188,8 +190,8 @@ async function getProject(ctx:OwnerContext, args:Args) {
   const {project,version} = await ownedVersion(ctx.user.id,args);
   const db = await getDb();
   const {requirements,nodes} = ensurePanorama(version.panorama_json,version.entry_file);
-  const versions = (await db.query('SELECT version_num,entry_file,changelog,created_at,file_count,size_bytes,is_purged,original_filename FROM project_versions WHERE project_id=? ORDER BY version_num DESC',[project.id]))
-    .map(row => ({versionNum:row.version_num,entryFile:row.entry_file,changelog:row.changelog,createdAt:row.created_at,fileCount:row.file_count,sizeBytes:row.size_bytes,isPurged:row.is_purged,originalFilename:row.original_filename}));
+  const versions = (await db.query('SELECT version_num,entry_file,changelog,created_at,file_count,size_bytes,is_purged,original_filename,skipped_json FROM project_versions WHERE project_id=? ORDER BY version_num DESC',[project.id]))
+    .map(row => ({versionNum:row.version_num,entryFile:row.entry_file,changelog:row.changelog,createdAt:row.created_at,fileCount:row.file_count,sizeBytes:row.size_bytes,isPurged:row.is_purged,originalFilename:row.original_filename,...skipReport(JSON.parse(row.skipped_json || '{}'))}));
   const visible = 'project_id=? AND is_hidden=FALSE AND deleted_at IS NULL';
   const pins = args.includePins === false ? [] : (await db.query(`SELECT id,page_path,pin_index,version_num,author_name,content,status,created_at FROM review_pins WHERE ${visible} ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END,pin_index LIMIT ?`,[project.id,args.pinLimit ?? 20]))
     .map(row => ({id:row.id,pagePath:row.page_path,pinIndex:row.pin_index,version:row.version_num,authorName:row.author_name,content:row.content,status:row.status,createdAt:row.created_at}));
@@ -375,6 +377,23 @@ async function packageFiles(files:Args[], maxBytes:number) {
   if (result.length>maxBytes) throw new Error('PACKAGE_TOO_LARGE');
   return result;
 }
+async function prepareUpload(ctx:OwnerContext,args:Args) {
+  if(await getConfigValue('site.maintenance_enabled')) throw new Error('MAINTENANCE');
+  if(!consume(`mcp:ticket:${ctx.user.id}`,3600_000,await getConfigValue<number>('upload.mcp_ticket_per_hour')).allowed) throw new Error('RATE_LIMITED');
+  const target=args.projectId || args.slug ? await ownedProject(ctx.user.id,args) : null;
+  const {maxUploadBytes}=await getUserEffectiveQuota(ctx.user.id);
+  if((await checkDiskFreeze()).frozen) throw new Error('DISK_FROZEN');
+  if(args.sizeBytes>maxUploadBytes) throw new ToolError('PACKAGE_TOO_LARGE',`Package is ${args.sizeBytes} bytes; this plan accepts at most ${maxUploadBytes} bytes.`);
+  const filename=args.filename ?? 'prototype.zip';
+  if(!/\.(?:zip|html?)$/i.test(filename) || !safePath(filename) || filename.includes('/') || (await getConfigValue<string[]>('upload.blocked_filenames')).some(pattern=>path.posix.matchesGlob(filename.toLowerCase(),pattern.toLowerCase()))) throw new Error('INVALID_ARGUMENTS');
+  const expiresInSec=await getConfigValue<number>('upload.mcp_ticket_ttl_sec'), now=Date.now(), expiresAt=now+1000*expiresInSec;
+  const uploadId='lup_'+crypto.randomBytes(32).toString('base64url'), uploadUrl=`${ctx.baseUrl}/api/mcp/upload`, authHeader=`Authorization: Bearer ${uploadId}`;
+  await (await getDb()).run(`INSERT INTO mcp_upload_tickets(id,token_hash,owner_id,pat_id,user_token_version,target_project_id,meta_json,original_filename,expected_bytes,max_bytes,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [crypto.randomUUID(),hashToken(uploadId),ctx.user.id,ctx.patId??null,ctx.user.token_version??0,target?.id??null,JSON.stringify({name:args.name,changelog:args.changelog,shareToolbarEnabled:args.shareToolbarEnabled,shareAiChatEnabled:args.shareAiChatEnabled,explicitFilename:args.filename!==undefined}),filename,args.sizeBytes??null,maxUploadBytes,now,expiresAt]);
+  const curl=`curl --fail-with-body -sS -X POST '${uploadUrl.replace(/'/g,"'\\''")}' -H '${authHeader}'`;
+  return {ok:true,uploadId,uploadUrl,method:'POST',authHeader,expiresAt,expiresInSec,maxUploadBytes,acceptedContentTypes:['application/zip','application/octet-stream','multipart/form-data'],target:{projectId:target?.id??null,slug:target?.slug??null,isNewProject:!target},
+    curlExample:`${curl} -H 'Content-Type: application/zip' --data-binary @prototype.zip`,multipartExample:`${curl} -F 'file=@prototype.zip'`,nextStep:'Upload the package, then read the version and share URL in the JSON response.'};
+}
 async function push(ctx:OwnerContext, args:Args) {
   if (await getConfigValue<boolean>('site.maintenance_enabled')) throw new Error('MAINTENANCE');
   if (['html','files','zipBase64'].filter(field => Object.hasOwn(args,field)).length !== 1) throw new Error('INVALID_ARGUMENTS');
@@ -394,11 +413,14 @@ async function push(ctx:OwnerContext, args:Args) {
       preferredName:args.name,changelog:args.changelog,shareToolbarEnabled:args.shareToolbarEnabled,shareAiChatEnabled:args.shareAiChatEnabled});
     return {result,isNewProject:!target};
   });
+  return finishPush(ctx.user.id,ctx.baseUrl,result,isNewProject);
+}
+export async function finishPush(userId:string,baseUrl:string,result:PublishOutcome,isNewProject:boolean) {
   if (result.requiresAuth) throw new Error('UNAUTHORIZED');
   const prdRuleCount = await result.finalizePrd();
-  const {project,version} = await ownedVersion(ctx.user.id,{projectId:result.project.id,version:result.version});
+  const {project,version} = await ownedVersion(userId,{projectId:result.project.id,version:result.version});
   return {ok:true,projectId:project.id,slug:project.slug,name:project.name,version:result.version,isNewProject,...overlaySettings(project),
-    ...links(ctx.baseUrl,project,version.entry_file,result.version),entryFile:version.entry_file,fileCount:version.file_count,sizeBytes:version.size_bytes,
+    ...links(baseUrl,project,version.entry_file,result.version),...skipReport(result),entryFile:version.entry_file,fileCount:version.file_count,sizeBytes:version.size_bytes,
     requirements:ensurePanorama(version.panorama_json,version.entry_file).requirements,prdRuleCount,
     scan:{status:version.scan_status,detail:JSON.parse(version.scan_detail || '[]')},hint:'Use the project ID or slug to publish the next version at the same share URL.'};
 }
@@ -418,6 +440,7 @@ export async function callTool(ctx:McpContext, name:unknown, args:Args) {
       case 'lingo_pull_prototype': payload=await readFiles(ctx,args,false); break;
       case 'lingo_update_project_settings': payload=await updateProjectSettings(ctx,args); break;
       case 'lingo_push_prototype': payload=await push(ctx,args); break;
+      case 'lingo_prepare_upload': payload=await prepareUpload(ctx,args); break;
       default: throw new Error('UNKNOWN_TOOL');
     }
   } catch (error) {

@@ -101,6 +101,7 @@ export async function restoreBackup(backupId: string, actorAdminId: string): Pro
     await db.transaction(async session => {
       if (db.engine === 'postgres') await session.run('SELECT pg_advisory_xact_lock(60311494)');
       for (const table of tables) await replaceRows(session, table, snapshot[table]);
+      if (source) await session.run('DELETE FROM mcp_upload_tickets');
       if (source) for (const table of appTables) {
         await session.run(`DELETE FROM ${table}`);
         const exists = source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [table]);
@@ -156,6 +157,7 @@ async function maintenance(params: JobParams) {
       return (await session.query(`DELETE FROM ${table} WHERE ${where} RETURNING id`, values)).length;
     }
     const smsDeleted = await clear('sms_codes','created_at',now-day);
+    await clear('mcp_upload_tickets','expires_at',now-day,'created_at');
     const span = interval(params,'created_at');
     const stages = await session.query(`SELECT id,storage_dir,claimed_by FROM upload_stagings WHERE expires_at<=?${span.sql}`, [now,...span.values]);
     if (!params.dryRun) for (const stage of stages) {
@@ -166,10 +168,23 @@ async function maintenance(params: JobParams) {
     const visitsDeleted = await clear('visit_logs','visited_at',now-retention*day);
     const tokensDeleted = await clear('admin_stepup_tokens','expires_at',now);
     await clear('risk_blacklists','expires_at',now,'created_at');
-    return { smsDeleted, stagingsDeleted: stages.length, visitsDeleted, tokensDeleted };
+    let ingestDeleted = 0;
+    const ingest = path.join(CONFIG.STORAGE_DIR, '.ingest');
+    for (const entry of await fs.promises.readdir(ingest, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+      if (!entry.isFile()) continue;
+      const file = path.join(ingest, entry.name);
+      const stat = await fs.promises.lstat(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (stat && stat.mtimeMs < now - 3600_000) {
+        ingestDeleted++;
+        if (!params.dryRun) await fs.promises.rm(file, { force: true });
+      }
+    }
+    return { smsDeleted, stagingsDeleted: stages.length, visitsDeleted, tokensDeleted, ingestDeleted };
   });
 }
-export async function runMaintenanceGc() { return maintenance({}); }
+export async function runMaintenanceGc() {
+  return maintenance({});
+}
 
 export async function listOpsJobs(): Promise<any[]> {
   const db = await getDb();
@@ -202,7 +217,7 @@ export async function rerunOpsJob(jobId: string, params: JobParams = {}): Promis
     if (jobId === 'orphan_scan') {
       const live = new Set((await db.query('SELECT id FROM projects')).map(row => row.id));
       const entries = await fs.promises.readdir(CONFIG.STORAGE_DIR,{withFileTypes:true}).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
-      for (const entry of entries) if (entry.isDirectory() && entry.name !== '_staging' && !live.has(entry.name)) {
+      for (const entry of entries) if (entry.isDirectory() && !['_staging','.ingest'].includes(entry.name) && !live.has(entry.name)) {
         const modified = (await fs.promises.stat(path.join(CONFIG.STORAGE_DIR,entry.name))).mtimeMs;
         if ((!params.since || modified >= Date.parse(params.since)) && (!params.until || modified <= Date.parse(params.until))) affectedCount++;
       }

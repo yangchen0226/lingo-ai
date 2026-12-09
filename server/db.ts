@@ -99,6 +99,7 @@ const SCHEMA_STATEMENTS = [
     panorama_json TEXT NOT NULL,
     dom_digest_json TEXT NOT NULL,
     changelog TEXT,
+    skipped_json TEXT,
     created_at BIGINT NOT NULL,
     UNIQUE(project_id, version_num)
   )`,
@@ -219,6 +220,13 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS ops_backups (
     id TEXT PRIMARY KEY, job_id TEXT, status TEXT NOT NULL DEFAULT 'pending', target TEXT, file_path TEXT,
     size_bytes BIGINT, sha256 TEXT, created_by TEXT, created_at BIGINT NOT NULL, finished_at BIGINT)`,
+  `CREATE TABLE IF NOT EXISTS mcp_upload_tickets (
+    id VARCHAR(36) PRIMARY KEY, token_hash VARCHAR(64) UNIQUE NOT NULL, owner_id VARCHAR(36) NOT NULL,
+    pat_id VARCHAR(36), user_token_version INTEGER NOT NULL DEFAULT 0, target_project_id VARCHAR(36),
+    meta_json TEXT NOT NULL, original_filename VARCHAR(255) NOT NULL, expected_bytes BIGINT, max_bytes BIGINT NOT NULL,
+    ip_masked TEXT, status VARCHAR(16) NOT NULL DEFAULT 'pending', bytes_received BIGINT NOT NULL DEFAULT 0,
+    error_code VARCHAR(64), result_json TEXT, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, consumed_at BIGINT)`,
+  `CREATE INDEX IF NOT EXISTS idx_mcp_upload_owner ON mcp_upload_tickets(owner_id,created_at)`,
   `CREATE TABLE IF NOT EXISTS user_api_tokens (
     id VARCHAR(36) PRIMARY KEY, user_id VARCHAR(36) NOT NULL, name VARCHAR(64) NOT NULL,
     token_prefix VARCHAR(16) NOT NULL, token_hash VARCHAR(64) NOT NULL UNIQUE,
@@ -258,6 +266,7 @@ const SEED_SQL = `INSERT INTO plan_tiers(code,name,max_projects,max_upload_mb,ma
  * first so unexpected permission or schema errors fail loudly instead of being swallowed.
  */
 const COLUMN_MIGRATIONS: Array<{ table: string; column: string; sqlType: string }> = [
+  { table:'project_versions', column:'skipped_json', sqlType:'TEXT' },
   { table: 'review_pins', column: 'ai_verdict', sqlType: 'VARCHAR(16)' },
   { table: 'review_pins', column: 'ai_reason_zh', sqlType: 'TEXT' },
   { table: 'review_pins', column: 'ai_reason_en', sqlType: 'TEXT' },
@@ -296,6 +305,7 @@ const BOOL_COLS = new Set(['is_verified', 'used', 'passcode_enabled', 'watermark
   'custom_slug_allowed','custom_domain_allowed','brand_badge_forced','hide_badge_allowed','is_active','hide_brand_badge',
   'is_purged','is_hidden','is_bot','stepup_verified','success','pending_apply','is_local','is_default','enabled','source_pull_enabled']);
 const NUM_COLS = new Set([
+  'expected_bytes','max_bytes','user_token_version',
   'last_used_at','revoked_at','source_pull_key_created_at','source_pull_key_last_used_at','owner_banned_until','owner_deleted_at',
   'temperature','max_tokens','timeout_ms','last_test_latency_ms','last_test_at',
   'created_at', 'last_login_at', 'last_totp_step', 'expires_at', 'updated_at', 'visited_at',

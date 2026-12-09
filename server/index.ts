@@ -35,6 +35,8 @@ function suppressPreviewCookies(res: Response) {
 
 export async function createApp() {
   fs.mkdirSync(CONFIG.STORAGE_DIR, { recursive: true });
+  fs.mkdirSync(path.join(CONFIG.STORAGE_DIR,'.ingest'),{recursive:true,mode:0o700});
+  try { new TextDecoder('gb18030'); } catch { console.warn('[HIGH] GB18030 decoder unavailable; Windows ZIP names may be misdecoded'); }
   await getDb();
   await getAllEffective();
   await bootstrapSuperAdmin();
@@ -71,8 +73,10 @@ export async function createApp() {
   const mcpGuestJson = express.json({limit:'64kb',strict:true});
   app.use('/mcp', (req,res,next) => (res.locals.mcp?.kind === 'share_pull' ? mcpGuestJson : mcpOwnerJson)(req,res,next));
   app.use('/api', apiPatGuard);
-  app.use(express.json({ limit: '2mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  const appJson = express.json({ limit: '2mb' });
+  const appUrlencoded = express.urlencoded({ extended: true });
+  app.use((req, res, next) => /^\/api\/mcp\/upload\/?$/i.test(req.path) ? next() : appJson(req, res, next));
+  app.use((req, res, next) => /^\/api\/mcp\/upload\/?$/i.test(req.path) ? next() : appUrlencoded(req, res, next));
 
   // 1. Platform REST API
   app.use('/api/admin/v1', createAdminRouter());
@@ -162,6 +166,7 @@ if (require.main === module) {
         console.log(`Lingo AI server listening on http://0.0.0.0:${CONFIG.PORT}`);
       });
 
+      server.requestTimeout=Math.max(server.requestTimeout || 0,300_000);
       let maintenance:Promise<unknown>|undefined;
       const gcTimer = setInterval(() => {
         maintenance ??= runMaintenanceGc().catch(() => console.warn('维护清理失败')).finally(() => { maintenance = undefined; });

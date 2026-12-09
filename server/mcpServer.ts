@@ -90,7 +90,7 @@ export const mcpGate:express.RequestHandler = async (req,res,next) => {
     if (!rate.allowed) return res.set('Retry-After',String(rate.retryAfterSec)).status(429).json(rpcError(null,-32003,'RATE_LIMITED'));
     if ('tokenId' in identity) touchPatLastUsed(identity.tokenId);
     res.locals.mcp = {kind:'user',user:identity.user,scopes:identity.scopes,baseUrl:resolveBaseUrl(req),ip,
-      ...('tokenId' in identity ? {tokenId:identity.tokenId} : {})};
+      ...('tokenId' in identity ? {tokenId:identity.tokenId,patId:identity.tokenId} : {})};
     next();
   } catch (error) {
     if (error instanceof BlockedAccount) return res.status(403).json(rpcError(null,-32002,'FORBIDDEN'));

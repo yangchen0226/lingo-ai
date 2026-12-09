@@ -25,6 +25,7 @@ export interface RateLimitRule {
   secondary?: {endpoint?: string; dimension: string; windowSec: number; max: number};
 }
 export const DEFAULT_RATELIMIT_RULES: RateLimitRule[] = [
+  {id:'mcp_upload',endpoint:'POST /api/mcp/upload',dimension:'ip',windowSec:60,max:10},
   {id:'sms_ip',endpoint:'POST /api/auth/sms/send',dimension:'ip',windowSec:600,max:10},
   {id:'sms_phone',endpoint:'POST /api/auth/sms/send',dimension:'phone',windowSec:3600,max:6},
   {id:'sms_verify',endpoint:'POST /api/auth/sms/verify',dimension:'ip+phone',windowSec:900,max:8,lockSec:900},
@@ -162,15 +163,17 @@ register('plan','plan',[
 ]);
 register('upload','upload',[
   ['max_upload_mb_free','免费套餐上传上限（MB）',num(50,1,500),'MAX_UPLOAD_MB_FREE'],['max_upload_mb_pro','专业套餐上传上限（MB）',infra(num(200,1,2000)),'MAX_UPLOAD_MB_PRO'],
-  ['max_single_file_bytes','解压后单文件字节上限',num(52428800,2**20,500*2**20)],['max_unzipped_bytes','解压总字节上限',num(209715200,10*2**20,5*2**30)],
-  ['max_zip_files','压缩包条目上限',num(2000,10,20000)],['max_compression_ratio','解压压缩比上限',{...num(100,10,200),safetyFloor:{prodMax:200,reason:'防止解压炸弹'}}],
+  ['mcp_ticket_ttl_sec','MCP 直传票据有效期（秒）',num(600,120,3600)],['mcp_ticket_per_hour','每用户每小时票据上限',num(20,1,200)],
+  ['skipped_report_limit','跳过文件回执条数上限',num(50,0,200)],['parse_timeout_ms','原型包解析超时（毫秒）',num(60000,5000,300000)],
+  ['max_single_file_bytes','解压后单文件字节上限',num(52428800,2**20,500*2**20)],['max_unzipped_bytes','解压总字节上限',num(524288000,10*2**20,5*2**30)],
+  ['max_zip_files','压缩包保留文件数上限',num(2000,10,20000)],['max_compression_ratio','解压压缩比上限',{...num(100,10,200),safetyFloor:{prodMax:200,reason:'防止解压炸弹'}}],
   ['max_path_depth','解压路径层级上限',num(12,3,32)],['max_path_length','路径长度上限',num(240,64,1024)],['allowed_extensions','允许的文件扩展名',array(extensions)],
   ['blocked_filenames','禁止的文件名模式',array(['.env','.git*','Thumbs.db','*.pem','*.key'])],['stream_decompress','流式解压计数',restart(floor(true,'限制解压内存使用'))],
   ['entropy_check_enabled','启用高熵脚本检测',bool(true)],['scan_mode','内容扫描模式',choice('heuristic','none heuristic clamav api')],
   ['scan_api_url','扫描服务地址',secret(url())],['scan_api_key','扫描服务密钥',secret(str('',16,256))],['scan_timeout_ms','扫描超时（毫秒）',num(30000,5000,120000)],
   ['block_on_scan_hit','拒绝命中风险的文件',bool(true)],['sha256_dedup_enabled','按 SHA256 去重',bool(true)],['hash_blocklist_sync_url','哈希黑名单同步地址',url()],
   ['staging_ttl_ms','暂存文件有效期（毫秒）',num(1800000,300000,7200000)],['staging_sweep_ms','暂存清扫周期（毫秒）',num(300000,60000,3600000)],
-  ['parse_timeout_ms','解析超时（毫秒）',num(20000,3000,120000)],['parse_max_files','解析文件数上限',num(1500,10,5000)],
+  ['parse_max_files','解析文件数上限',num(1500,10,5000)],
   ['blocked_segments','跳过的目录段',array(['__MACOSX','.git','.svn','node_modules'])],['allow_symlinks','允许符号链接',floor(false,'防止目录穿越')],
   ['staging_gc_interval_ms','暂存清理间隔（毫秒）',num(600000,60000,3600000)],['staging_gc_grace_ms','暂存清理宽限期（毫秒）',num(300000,60000,1800000)],
   ['entry_file_priority','入口文件识别优先序',array(['index.html','index.htm','start.html','home.html','main.html'])],['parse_max_html_pages','最多解析页面数',num(24,5,200)],
@@ -202,7 +205,7 @@ register('ratelimit','ratelimit',[
   ['enabled','启用全站限流',bool(true),'RATE_LIMIT_ENABLED'],['store','计数器后端',restart(choice('memory','memory redis'))],
   ['redis_url','Redis 连接地址',restart(secret(url()))],['key_prefix','计数键前缀',restart(str('rl:',1,32))],['fail_open','存储不可用时放行',bool(true)],
   ['failure_key_max','内存计数键上限',num(50000,1000,1000000)],['ban_escalation','连续超限封禁梯度',array(['5m','30m','6h','24h'])],
-  ['response_mode','限流响应方式',choice('429','429 block')],['rules','十四组端点限流细则',json(DEFAULT_RATELIMIT_RULES)]
+  ['response_mode','限流响应方式',choice('429','429 block')],['rules','端点限流细则',json(DEFAULT_RATELIMIT_RULES)]
 ]);
 register('storage','storage',[
   ['driver','存储驱动',restart(choice('local','local s3 oss cos'))],['local_dir','本地存储根目录',restart(str(CONFIG.STORAGE_DIR,1,4096)),'STORAGE_DIR'],

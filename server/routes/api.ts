@@ -4,19 +4,21 @@ import os from 'os';
 import path from 'path';
 import express, { Request, Response } from 'express';
 import multer from 'multer';
+import { PassThrough, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import jwt from 'jsonwebtoken';
 import { getConfigValue } from '../configService';
 import { isRiskBlacklisted } from '../riskBlacklist';
 import { checkDiskFreeze, getUserEffectiveQuota } from '../quotaService';
 import { CONFIG, isIsolatedPreviewOrigin, isPreviewHost } from '../config';
-import { claimStagingIntoProject, publishPrototypeBuffer, PublishError } from '../publishService';
+import { claimStagingIntoProject, publishPrototypeBuffer, publishPrototypeFile, PublishError } from '../publishService';
 import { resolveBaseUrl } from '../urls';
-import { BlockedAccount, hashToken, headerToken, patFailureKey, touchPatLastUsed, verifyPat } from '../pat';
+import { Account, accountBlocked, BlockedAccount, hashToken, headerToken, patFailureKey, touchPatLastUsed, verifyPat } from '../pat';
 import { authenticateShareProject, generateShareKey, resetShareKeyUsage, shareFailureKey, touchShareKeyUsed } from '../sharePull';
 import { createTokenRouter } from './tokens';
 import { createMcpKitRouter } from '../mcpKit';
 import { DbAdapter, getDb, isUserEmailConflict } from '../db';
-import { ownedVersion, storedFiles, storedZip, withHeavySlot } from '../mcpTools';
+import { finishPush, ownedVersion, storedFiles, storedZip, withHeavySlot } from '../mcpTools';
 import {
   AuthedRequest,
   AuthUser,
@@ -36,7 +38,7 @@ import {
   verifyVisitorCapabilityToken,
   visitorCors
 } from '../auth';
-import { buildSamplePrototypeZip, PageDomDigest } from '../zipEngine';
+import { buildSamplePrototypeZip, PageDomDigest, skipReport } from '../zipEngine';
 import {
   analyzeReviewPin,
   answerReviewQuestion,
@@ -58,6 +60,7 @@ type ApiRequest = AuthedRequest & { patTokenId?: string };
 export const apiPatGuard: express.RequestHandler = async (req: ApiRequest, res, next) => {
   const token = headerToken(req);
   if (!token?.startsWith('lgp_')) return next();
+  if (/^\/mcp\/upload\/?$/i.test(req.path)) return res.status(403).json({error:'PAT_PATH_FORBIDDEN',message:'Use the one-time lup_ upload ticket from lingo_prepare_upload.'});
   try {
     if (await isRiskBlacklisted('ip',req.ip || req.socket.remoteAddress || '')) return res.status(403).json({error:'IP_BLACKLISTED'});
     const failureKey = patFailureKey(req);
@@ -168,11 +171,54 @@ apiRouter.use((req: ApiRequest, res, next) => {
   next();
 });
 
+function runMulterSingle(req: Request, res: Response, filename: string, fileSize: number, fields: number, parts: number): Promise<void> {
+  const destFile = path.join(ingestDir(), filename);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanupAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.off('aborted', onAbort);
+      req.off('error', onAbort);
+      req.off('close', onClose);
+      fs.promises.rm(destFile, { force: true }).catch(() => {});
+      reject(new Error('UPLOAD_ABORTED'));
+    };
+    const onAbort = () => cleanupAbort();
+    const onClose = () => { if (!req.complete) cleanupAbort(); };
+    req.once('aborted', onAbort).once('error', onAbort).once('close', onClose);
+    multer({ storage: ingestStorage(filename), limits: { fileSize, files: 1, fields, parts } }).single('file')(req, res, (error?: any) => {
+      req.off('aborted', onAbort);
+      req.off('error', onAbort);
+      req.off('close', onClose);
+      if (settled) {
+        fs.promises.rm(destFile, { force: true }).catch(() => {});
+        return;
+      }
+      settled = true;
+      if (error) {
+        fs.promises.rm(destFile, { force: true }).catch(() => {});
+        return reject(error);
+      }
+      resolve();
+    });
+  });
+}
+
 const parseUpload:express.RequestHandler = async (req:AuthedRequest,res,next) => {
   try {
     const fileSize = req.user ? (await getUserEffectiveQuota(req.user.id)).maxUploadBytes : await getConfigValue<number>('upload.max_upload_mb_free') * 2**20;
-    multer({storage:multer.memoryStorage(),limits:{fileSize,files:1,fields:5,parts:6}}).single('file')(req,res,next);
-  } catch (error) { next(error); }
+    await runMulterSingle(req, res, `web-${crypto.randomUUID()}.bin`, fileSize, 5, 6);
+    next();
+  } catch (error: any) {
+    if (error?.message === 'UPLOAD_ABORTED') {
+      if (!res.headersSent && !res.writableEnded) {
+        res.set('Connection', 'close').status(400).json({ error: 'UPLOAD_ABORTED', message: '上传中断，请重试 / Upload interrupted' });
+      }
+      return;
+    }
+    next(error);
+  }
 };
 
 apiRouter.use('/tokens', createTokenRouter());
@@ -491,21 +537,22 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
   };
 }
 
-async function handleIncomingPackageBuffer(
+async function handleIncomingPackage(
   req: AuthedRequest,
   res: Response,
-  buffer: Buffer,
+  source: Buffer|string,
   originalFilename: string,
   targetProjectId?: string,
   changelog?: string
 ) {
   try {
-    const outcome = await publishPrototypeBuffer({user:req.user, buffer, originalFilename, targetProjectId, changelog});
-    if (outcome.requiresAuth) return res.json(outcome);
+    const input={user:req.user,originalFilename,targetProjectId,changelog};
+    const outcome = typeof source==='string' ? await publishPrototypeFile({...input,filePath:source}).finally(()=>fs.promises.rm(source,{force:true})) : await publishPrototypeBuffer({...input,buffer:source});
+    if (outcome.requiresAuth) return res.json({...outcome,...skipReport(outcome.summary)});
     await outcome.finalizePrd();
     const db = await getDb();
     const project = await buildFullProjectPayload(db, await db.get('SELECT * FROM projects WHERE id=?',[outcome.project.id]), req, res);
-    return res.json({requiresAuth:false, project});
+    return res.json({requiresAuth:false, project,...skipReport(outcome)});
   } catch (error) {
     if (error instanceof PublishError) return res.status(uploadErrorStatus(error.message)).json({error:error.message, message:error.detail});
     throw error;
@@ -697,12 +744,93 @@ async function diskGuard(_req:Request,res:Response,next:express.NextFunction) {
   } catch (error) { next(error); }
 }
 function uploadErrorStatus(code:string) {
+  if (code==='UPLOAD_TICKET_REQUIRED' || code==='UPLOAD_TICKET_REVOKED') return 401;
+  if (code==='UPLOAD_TICKET_USED') return 409;
+  if (code==='UPLOAD_TICKET_EXPIRED') return 410;
+  if (code==='UPLOAD_TICKET_NOT_FOUND') return 404;
+  if (code==='ACCOUNT_BANNED') return 403;
+  if (code==='RATE_LIMITED') return 429;
+  if (code==='BUSY' || code==='MAINTENANCE') return 503;
+  if (code==='UNSUPPORTED_MEDIA_TYPE') return 415;
   if (code === 'DISK_FROZEN') return 503;
   if (code === 'PACKAGE_TOO_LARGE') return 413;
   if (code === 'PROJECT_NOT_FOUND') return 404;
   if (code.endsWith('_QUOTA_EXCEEDED')) return 403;
   return 400;
 }
+const ingestDir=()=>path.join(CONFIG.STORAGE_DIR,'.ingest');
+function ingestStorage(name:string) {
+  return multer.diskStorage({destination:ingestDir(),filename:(_req,_file,callback)=>callback(null,name)});
+}
+async function claimTicket(token:string) {
+  const db=await getDb();
+  return db.transaction(async session=>{
+    const ticket=await session.get(`SELECT * FROM mcp_upload_tickets WHERE token_hash=?${db.engine==='postgres'?' FOR UPDATE':''}`,[hashToken(token)]);
+    if(!ticket) throw new Error('UPLOAD_TICKET_NOT_FOUND');
+    if(ticket.status!=='pending') throw new Error('UPLOAD_TICKET_USED');
+    if(ticket.expires_at<=Date.now()) throw new Error('UPLOAD_TICKET_EXPIRED');
+    const user=await session.get<Account>('SELECT id,email,phone,nickname,plan,preferred_lang,is_verified,status,banned_until,deleted_at,token_version FROM users WHERE id=?',[ticket.owner_id]);
+    if(!user || user.deleted_at!==null) throw new Error('UPLOAD_TICKET_NOT_FOUND');
+    if(accountBlocked(user) || !['active','banned_temp'].includes(user.status)) throw new Error('ACCOUNT_BANNED');
+    if((ticket.user_token_version ?? 0) !== (user.token_version ?? 0)) throw new Error('UPLOAD_TICKET_REVOKED');
+    if(ticket.pat_id && !await session.get('SELECT id FROM user_api_tokens WHERE id=? AND user_id=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)',[ticket.pat_id,user.id,Date.now()])) throw new Error('UPLOAD_TICKET_REVOKED');
+    const maintenance=await session.get('SELECT value_text FROM system_configs WHERE config_key=?',['site.maintenance_enabled']);
+    if(maintenance?.value_text==='true') throw new Error('MAINTENANCE');
+    if(!consume(`mcp:push:${user.id}`,3600_000,20).allowed) throw new Error('RATE_LIMITED');
+    if(ticket.target_project_id && !await session.get("SELECT id FROM projects WHERE id=? AND owner_id=? AND status='active' AND deleted_at IS NULL",[ticket.target_project_id,user.id])) throw new Error('PROJECT_NOT_FOUND');
+    await session.run("UPDATE mcp_upload_tickets SET status='uploading',consumed_at=? WHERE id=?",[Date.now(),ticket.id]);
+    return {ticket,user};
+  });
+}
+async function mcpUploadHandler(req:Request,res:Response,next:express.NextFunction) {
+  let tmp:string|undefined, ticketId:string|undefined, received=0;
+  try {
+    const token=req.get('authorization')?.match(/^Bearer (lup_\S+)$/i)?.[1];
+    if(!token) throw new Error('UPLOAD_TICKET_REQUIRED');
+    const type=(req.get('content-type')||'').split(';')[0].trim().toLowerCase();
+    if(!['multipart/form-data','','application/zip','application/octet-stream'].includes(type)) throw new Error('UNSUPPORTED_MEDIA_TYPE');
+    const {ticket,user}=await claimTicket(token);
+    ticketId=ticket.id; tmp=path.join(ingestDir(),ticket.id);
+    const meta=JSON.parse(ticket.meta_json);
+    let originalFilename=ticket.original_filename;
+    if(type==='multipart/form-data') {
+      try {
+        await runMulterSingle(req, res, ticket.id, ticket.max_bytes, 3, 4);
+      } catch (error: any) {
+        if (error?.message === 'UPLOAD_ABORTED') throw error;
+        throw new Error(error?.code === 'LIMIT_FILE_SIZE' ? 'PACKAGE_TOO_LARGE' : 'INVALID_ARCHIVE');
+      }
+      received=req.file?.size??0;
+      const name=path.posix.basename(Buffer.from(req.file?.originalname??'','latin1').toString('utf8').replace(/\\/g,'/'));
+      if(!meta.explicitFilename && /\.(?:zip|html?)$/i.test(name) && !/[\x00-\x1f:\uFFFD]/.test(name) && name.length<=255) originalFilename=name;
+    } else {
+      if(Number(req.get('content-length'))>ticket.max_bytes) throw new Error('PACKAGE_TOO_LARGE');
+      const body=new PassThrough();
+      const abort=()=>body.destroy(new Error('UPLOAD_ABORTED'));
+      req.once('aborted',abort).once('error',abort).pipe(body);
+      try {
+        await pipeline(body,new Transform({transform(chunk,_encoding,callback){received+=chunk.length; callback(received>ticket.max_bytes?new Error('PACKAGE_TOO_LARGE'):null,chunk);}}),fs.createWriteStream(tmp,{flags:'wx',mode:0o600}));
+      } finally { req.unpipe(body); req.off('aborted',abort).off('error',abort); }
+    }
+    if(!received) throw new Error('INVALID_ARCHIVE');
+    const filePath=tmp;
+    const result=await withHeavySlot(()=>publishPrototypeFile({user,filePath,originalFilename,targetProjectId:ticket.target_project_id,preferredName:meta.name,changelog:meta.changelog,shareToolbarEnabled:meta.shareToolbarEnabled,shareAiChatEnabled:meta.shareAiChatEnabled}));
+    const payload=await finishPush(user.id,resolveBaseUrl(req),result,!ticket.target_project_id);
+    await fs.promises.rm(tmp,{force:true}); tmp=undefined;
+    await (await getDb()).run("UPDATE mcp_upload_tickets SET status='done',result_json=?,bytes_received=? WHERE id=?",[JSON.stringify(payload),received,ticketId]);
+    res.json(payload);
+  } catch(error:any) {
+    const code=/^[A-Z][A-Z_]+$/.test(error.message)?error.message:'UPLOAD_FAILED';
+    try {
+      if(ticketId) await (await getDb()).run("UPDATE mcp_upload_tickets SET status='failed',error_code=?,bytes_received=? WHERE id=?",[code,received,ticketId]);
+      if(res.headersSent || res.writableEnded) return;
+      if(code==='BUSY') res.set('Retry-After','5');
+      if(code==='PACKAGE_TOO_LARGE' || code==='UPLOAD_ABORTED') res.set('Connection','close');
+      res.status(code==='UPLOAD_FAILED'?500:uploadErrorStatus(code)).json({error:code,message:error instanceof PublishError?error.detail:code});
+    } catch(failed) { next(failed); }
+  } finally { if(tmp) await fs.promises.rm(tmp,{force:true}).catch(next); }
+}
+apiRouter.post('/mcp/upload',createRateLimiter('mcp_upload'),diskGuard,mcpUploadHandler);
 apiRouter.post('/upload', createRateLimiter('upload'),diskGuard, parseUpload, async (req: AuthedRequest, res) => {
   try {
     if (!req.file) {
@@ -711,29 +839,32 @@ apiRouter.post('/upload', createRateLimiter('upload'),diskGuard, parseUpload, as
     const originalFilename = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
     const projectId = req.body?.projectId ? String(req.body.projectId) : undefined;
     const changelog = req.body?.changelog ? String(req.body.changelog) : undefined;
-    return await handleIncomingPackageBuffer(req, res, req.file.buffer, originalFilename, projectId, changelog);
+    return await handleIncomingPackage(req, res, req.file.path, originalFilename, projectId, changelog);
   } catch (err: any) {
     const code = err?.message || 'UPLOAD_PARSE_ERROR';
     const msgMap: Record<string, string> = {
       UNSUPPORTED_FORMAT: '仅支持上传 .zip 压缩包或 .html 单文件 / Only .zip or .html supported',
       NO_HTML_ENTRY_FOUND: '压缩包内未找到可渲染的 HTML 入口文件 / No .html file found inside archive',
-      NO_VALID_STATIC_FILES: '压缩包内未包含合法的静态网页资源',
+      NO_VALID_STATIC_FILES: '压缩包内未包含合法的静态网页资源 / No supported static files',
       INVALID_ARCHIVE: '压缩包已损坏或格式不正确 / Corrupt or invalid archive',
-      ARCHIVE_HASH_BLOCKED:'归档 SHA-256 命中风险黑名单，上传已拒绝',
+      ARCHIVE_HASH_BLOCKED:'归档命中风险黑名单 / Archive hash blocked',
+      ARCHIVE_PATH_TRAVERSAL:'路径不安全 / Unsafe archive path', ARCHIVE_SYMLINK:'不支持符号链接 / Symlinks are not supported',
+      ARCHIVE_PARSE_TIMEOUT:'解析超时 / Archive analysis timed out', ARCHIVE_COMPRESSION_RATIO:'压缩比过高 / Excessive compression ratio',
+      ARCHIVE_CENTRAL_DIRECTORY_TOO_LARGE:'压缩包目录过大 / ZIP directory exceeds 16 MiB',UPLOAD_FILENAME_BLOCKED:'文件名不允许 / Filename blocked',
       FILE_TOO_LARGE: '单文件 HTML 超过体积上限 / Single HTML file exceeds size limit',
-      ARCHIVE_UNZIPPED_TOO_LARGE: '解压后总大小超过安全阈值 (200MB)',
-      TOO_MANY_FILES_IN_ARCHIVE: '压缩包内文件数量超过上限 (2000)'
+      ARCHIVE_UNZIPPED_TOO_LARGE: `解压大小超限 / Uncompressed limit: ${await getConfigValue('upload.max_unzipped_bytes')} bytes total, ${await getConfigValue('upload.max_single_file_bytes')} per file`,
+      TOO_MANY_FILES_IN_ARCHIVE: `压缩包条目过多 / Too many entries (kept-file limit: ${await getConfigValue('upload.max_zip_files')})`
     };
     const publicCode = /^[A-Z_]+$/.test(code) ? code : 'UPLOAD_PARSE_ERROR';
     return res.status(uploadErrorStatus(publicCode)).json({ error: publicCode, message: msgMap[publicCode] || publicCode });
-  }
+  } finally { if(req.file) await fs.promises.rm(req.file.path,{force:true}); }
 });
 
 apiRouter.post('/upload/sample', createRateLimiter('upload_sample'),diskGuard, async (req: AuthedRequest, res) => {
   try {
     const sampleBuf = buildSamplePrototypeZip();
     const projectId = req.body?.projectId ? String(req.body.projectId) : undefined;
-    return await handleIncomingPackageBuffer(
+    return await handleIncomingPackage(
       req,
       res,
       sampleBuf,
