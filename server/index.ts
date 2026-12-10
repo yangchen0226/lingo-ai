@@ -91,16 +91,27 @@ export async function createApp() {
   // 3. Serve built React SPA in production
   const clientDistDir = ['dist/client','dist'].map(dir => path.resolve(process.cwd(),dir)).find(dir => fs.existsSync(path.join(dir,'index.html')));
   if (clientDistDir) {
+    const indexHtmlPath = path.join(clientDistDir, 'index.html');
     const serveClient = express.static(clientDistDir, {setHeaders(res, file) {
-      if (file === path.join(clientDistDir,'index.html')) res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      if (file === indexHtmlPath) {
+        res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      } else if (file.includes(`${path.sep}assets${path.sep}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      }
     }});
     app.use((req,res,next) => /^\/(api|mcp|s|p|server)(\/|$)/i.test(req.path) ? next() : serveClient(req,res,next));
     app.get('*', (req, res, next) => {
       if (/^\/(api|mcp|s|p)(\/|$)/i.test(req.path)) {
         return next();
       }
+      // Never return index.html (200 text/html) for missing static assets or stale hashed JS/CSS chunks
+      if (req.path.startsWith('/assets/') || /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|json)$/i.test(req.path)) {
+        return res.set('Cache-Control', 'no-store').sendStatus(404);
+      }
       res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
-      res.sendFile(path.join(clientDistDir, 'index.html'));
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(indexHtmlPath);
     });
   }
 

@@ -9,6 +9,7 @@ import React, {
   useState
 } from 'react';
 import { Icon, IconName, LingoGem } from '../Icons';
+import { isChunkLoadError, lazyWithChunkRecovery } from '../chunkRecovery';
 import {
   ADMIN_ROLE_LABELS,
   adminApi,
@@ -188,7 +189,7 @@ function createPlaceholderPage(def: AdminMenuDef): React.ComponentType<AdminPage
 const LAZY_PAGES: Record<AdminTab, React.LazyExoticComponent<React.ComponentType<AdminPageProps>>> =
   ADMIN_MENU.reduce(
     (acc, def) => {
-      acc[def.tab] = React.lazy(async () => {
+      acc[def.tab] = lazyWithChunkRecovery(async () => {
         const loader = PAGE_LOADERS[def.modulePath];
         if (!loader) {
           return { default: createPlaceholderPage(def) };
@@ -258,18 +259,29 @@ class AdminPageErrorBoundary extends Component<BoundaryProps, BoundaryState> {
 
   render() {
     if (this.state.error) {
+      const staleChunk = isChunkLoadError(this.state.error);
       return (
         <div className="adm-empty-state" role="alert">
           <Icon name="shield" size={22} />
-          <div style={{ fontWeight: 650, color: '#0F172A' }}>当前页面渲染遇到异常</div>
-          <div className="adm-hint">{this.state.error.message}</div>
+          <div style={{ fontWeight: 650, color: '#0F172A' }}>
+            {staleChunk ? '系统已发布新版本，需要刷新页面' : '当前页面渲染遇到异常'}
+          </div>
+          <div className="adm-hint">
+            {staleChunk ? '旧版页面资源已失效，点击下方按钮即可加载最新版本。' : this.state.error.message}
+          </div>
           <button
             type="button"
             className="adm-btn adm-btn-sm"
-            onClick={() => this.setState({ error: null })}
+            onClick={() => {
+              if (staleChunk) {
+                window.location.reload();
+              } else {
+                this.setState({ error: null });
+              }
+            }}
           >
             <Icon name="refresh" size={13} />
-            <span>重新加载页面</span>
+            <span>{staleChunk ? '刷新加载最新版' : '重新加载页面'}</span>
           </button>
         </div>
       );

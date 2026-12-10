@@ -598,6 +598,17 @@ async function runE2E() {
     await requirementRegression();
     await zipRegression();
     await directUploadRegression(baseUrl);
+    if (fs.existsSync(path.resolve(process.cwd(), 'dist/client/index.html'))) {
+      const spaHome = await fetch(`${baseUrl}/`);
+      assert.strictEqual(spaHome.status, 200);
+      assert.strictEqual(spaHome.headers.get('cache-control'), 'no-cache, no-store, must-revalidate');
+      const spaAdmin = await fetch(`${baseUrl}/admin/overview`);
+      assert.strictEqual(spaAdmin.status, 200);
+      assert.strictEqual(spaAdmin.headers.get('cache-control'), 'no-cache, no-store, must-revalidate');
+      const missingChunk = await fetch(`${baseUrl}/assets/OverviewPage-stale000.js`);
+      assert.strictEqual(missingChunk.status, 404);
+      assert.strictEqual(missingChunk.headers.get('cache-control'), 'no-store');
+    }
     console.log('  ✓ 1. Health check & SQLite persistence initialized');
 
     // 2. Unauthenticated user uploads a .zip package -> receives stagingToken
