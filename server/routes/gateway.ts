@@ -255,14 +255,41 @@ export function rewritePrototypeCss(css: string, relCssPath: string): string {
   );
 }
 
-async function applySandboxHeaders(res: Response, filePath: string) {
+function buildSafePreviewCsp(req: Request, projectSlug?: string, includeAncestors = true): string {
+  const reviewer = CONFIG.ADMIN_ORIGIN ? httpOrigin(CONFIG.ADMIN_ORIGIN) || "'self'" : "'self'";
+  const frameAncestors = reviewer === "'self'" ? "'self'" : `'self' ${reviewer}`;
+  const trustedOrigins = [httpOrigin(CONFIG.APP_ORIGIN), httpOrigin(CONFIG.PREVIEW_ORIGIN)].filter(Boolean);
+  const reqHost = req.get('host');
+  const matchedTrusted = reqHost
+    ? trustedOrigins.find(origin => normalizeHost(new URL(origin).host) === normalizeHost(reqHost))
+    : '';
+  const devFallback = !CONFIG.IS_PROD && reqHost ? httpOrigin(`${req.protocol}://${reqHost}`) : '';
+  const currentOrigin = matchedTrusted || devFallback || '';
+  const scopedProject = currentOrigin && projectSlug ? `${currentOrigin}/s/${encodeURIComponent(projectSlug)}/` : '';
+  const directives = [
+    'sandbox allow-same-origin',
+    "default-src 'self' data: blob:",
+    "style-src 'self' 'unsafe-inline' data: blob:",
+    "style-src-attr 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data: blob:",
+    "script-src 'none'",
+    "form-action 'none'",
+    "object-src 'none'",
+    `frame-src ${scopedProject || "'none'"}`,
+    `base-uri ${scopedProject || "'none'"}`
+  ];
+  if (includeAncestors) directives.push(`frame-ancestors ${frameAncestors}`);
+  return directives.join('; ');
+}
+
+async function applySandboxHeaders(res: Response, filePath: string, projectSlug?: string) {
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   if (res.locals.safePreview) {
     res.set('Cross-Origin-Resource-Policy','same-origin');
-    const reviewer = CONFIG.ADMIN_ORIGIN ? new URL(CONFIG.ADMIN_ORIGIN).origin : "'self'";
     res.removeHeader('X-Frame-Options');
-    res.set('Content-Security-Policy',`sandbox allow-same-origin; default-src 'self' data: blob:; script-src 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors ${reviewer}`);
+    res.set('Content-Security-Policy', buildSafePreviewCsp(res.req, projectSlug, true));
     res.set('Cache-Control','private, no-store');
     res.set('Referrer-Policy',res.req.query.__admin_preview_ticket ? 'no-referrer' : 'same-origin');
     return;
@@ -606,7 +633,7 @@ function projectGate(req:Request,res:Response,project:any,refererAsset=false) {
     res.cookie('lingo_safe_preview',ticket,{...options,path:scope});
     res.cookie(assetCookie,ticket,{...options,path:'/'});
   }
-  if (safe) res.set({'Referrer-Policy':'no-referrer','Cache-Control':'private, no-store','X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"sandbox allow-same-origin; default-src 'self' data: blob:; script-src 'none'; form-action 'none'"});
+  if (safe) res.set({'Referrer-Policy':'no-referrer','Cache-Control':'private, no-store','X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':buildSafePreviewCsp(req, project.slug, false)});
   return true;
 }
 
@@ -679,7 +706,7 @@ gatewayRouter.get('/p/:slug', async (req, res) => {
   if (visitId) qs.set('vid', visitId);
   const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
   const mount = isIsolatedPreviewOrigin() && !project.passcode_enabled && !res.locals.safePreview
-    ? `${httpOrigin(CONFIG.PREVIEW_ORIGIN)}/s/${encodeURIComponent(project.slug)}/__v${project.current_version}` : `/s/${project.slug}`;
+    ? `${httpOrigin(CONFIG.PREVIEW_ORIGIN)}/s/${encodeURIComponent(project.slug)}/__v${project.current_version}` : `/s/${encodeURIComponent(project.slug)}`;
   res.set('Cache-Control', (res.locals.safePreview || project.passcode_enabled) ? 'private, no-store' : 'no-store');
   return res.redirect(302, `${mount}/${entryFile}${querySuffix}`);
 });
@@ -3697,7 +3724,7 @@ async function servePrototypeFile(
   project: any,
   options: { baseHref?: string } = {}
 ) {
-  await applySandboxHeaders(res, filePath);
+  await applySandboxHeaders(res, filePath, project?.slug);
 
   const relPage = path.relative(rootDir, filePath).replace(/\\/g, '/');
 
@@ -3707,6 +3734,20 @@ async function servePrototypeFile(
     if (res.locals.safePreview) {
       const document = load(rewritten);
       document('meta[http-equiv]').filter((_,meta) => document(meta).attr('http-equiv')?.trim().toLowerCase()==='refresh').remove();
+      document('style').each((_, el) => {
+        const cssBody = document(el).html();
+        if (cssBody) document(el).html(rewritePrototypeCss(cssBody, relPage));
+      });
+      document('[style]').each((_, el) => {
+        const inlineCss = document(el).attr('style');
+        if (inlineCss && inlineCss.includes('/')) document(el).attr('style', rewritePrototypeCss(inlineCss, relPage));
+      });
+      document('a[href], area[href]').each((_, el) => {
+        const href = (document(el).attr('href') || '').trim();
+        if (/^(?:https?:|\/\/|javascript:|vbscript:|data:|\/(?:admin|api|mcp|p|s)(?:\/|$|\?|#))/i.test(href)) {
+          document(el).removeAttr('href');
+        }
+      });
       rewritten = document.html();
     }
 
