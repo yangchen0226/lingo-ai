@@ -1989,16 +1989,30 @@ body::-webkit-scrollbar {
 
 .lg-flow-hud {
   position: absolute;
-  top: 8px;
-  left: 20px;
-  right: 20px;
+  bottom: 16px;
+  right: 18px;
+  top: auto;
+  left: auto;
   z-index: 6;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 8px;
   pointer-events: none;
+}
+
+.lg-flow-zoom-sep {
+  width: 1px;
+  height: 15px;
+  background: rgba(15, 23, 42, 0.1);
+  margin: 0 3px;
+}
+
+.lg-flow-reset-inline {
+  border-left: none !important;
+  margin-left: 0 !important;
+  padding: 0 9px !important;
 }
 
 .lg-flow-hud-left {
@@ -5107,9 +5121,10 @@ body::-webkit-scrollbar {
   }
 
   .lg-flow-hud {
-    top: 6px;
-    left: 12px;
+    bottom: 12px;
     right: 12px;
+    top: auto;
+    left: auto;
     gap: 6px 8px;
   }
 

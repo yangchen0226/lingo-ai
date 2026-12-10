@@ -64,6 +64,75 @@ export interface ProjectRequirementBrief {
   pageCount: number;
 }
 
+export type VersionSourceChannel = 'web' | 'mcp' | 'sample' | 'rollback' | 'import';
+
+export interface VersionDiffSummary {
+  pagesAdded: number;
+  pagesModified: number;
+  pagesRemoved: number;
+  filesAdded: number;
+  filesModified: number;
+  filesRemoved: number;
+  bytesDelta: number;
+  totalFiles: number;
+}
+
+export interface PageDiffItem {
+  path: string;
+  title: string;
+  status: 'added' | 'modified' | 'removed';
+  requirementId?: string;
+  requirementTitle?: string;
+}
+
+export interface FileDiffItem {
+  path: string;
+  status: 'added' | 'modified' | 'removed';
+  bytes: number;
+  prevBytes?: number;
+  deltaBytes: number;
+}
+
+export interface VersionDiffPayload {
+  versionNum: number;
+  parentVersionNum: number | null;
+  shortSha: string;
+  summary: VersionDiffSummary;
+  pages: PageDiffItem[];
+  files: FileDiffItem[];
+  filesTruncated: boolean;
+  purged: boolean;
+  baselineUnavailable?: boolean;
+}
+
+export interface VersionItem {
+  versionNum: number;
+  originalFilename: string;
+  entryFile: string;
+  fileCount: number;
+  sizeBytes: number;
+  changelog: string | null;
+  createdAt: number;
+  commitTitle?: string;
+  sourceChannel?: VersionSourceChannel;
+  parentVersionNum?: number | null;
+  rollbackTargetVersion?: number | null;
+  shortSha?: string;
+  diffSummary?: VersionDiffSummary | null;
+  isPurged?: boolean;
+}
+
+export interface PageDomDigest {
+  path: string;
+  title: string;
+  headings?: string[];
+  buttons?: string[];
+  inputs?: string[];
+  tableHeaders?: string[];
+  linksTo?: string[];
+  textSnippet?: string;
+}
+
 export interface ProjectSummary {
   id: string;
   slug: string;
@@ -78,7 +147,12 @@ export interface ProjectSummary {
   totalViews: number;
   unreadPins: number;
   updatedAt: number;
+  pageCount?: number;
   requirementCount?: number;
+  versionCount?: number;
+  latestCommitTitle?: string;
+  latestSourceChannel?: VersionSourceChannel;
+  latestVersionAt?: number;
   requirements?: ProjectRequirementBrief[];
 }
 
@@ -542,15 +616,7 @@ export interface ProjectDetail {
   totalViews: number;
   createdAt: number;
   updatedAt: number;
-  versions: Array<{
-    versionNum: number;
-    originalFilename: string;
-    entryFile: string;
-    fileCount: number;
-    sizeBytes: number;
-    changelog: string | null;
-    createdAt: number;
-  }>;
+  versions: VersionItem[];
   panorama: {
     nodes: PanoramaNode[];
     edges: PanoramaEdge[];
@@ -741,10 +807,20 @@ export const api = {
       body: JSON.stringify({ lang })
     }),
 
-  uploadPackage: (file: File, projectId?: string) => {
+  uploadPackage: (
+    file: File,
+    projectId?: string,
+    meta?: { name?: string; commitTitle?: string; changelog?: string }
+  ) => {
     const fd = new FormData();
     fd.append('file', file);
     if (projectId) fd.append('projectId', projectId);
+    const name = meta?.name?.trim();
+    if (name) fd.append('name', name);
+    const commitTitle = meta?.commitTitle?.trim();
+    if (commitTitle) fd.append('commitTitle', commitTitle);
+    const changelog = meta?.changelog?.trim();
+    if (changelog) fd.append('changelog', changelog);
     return reqJson<{
       requiresAuth: boolean;
       stagingToken?: string;
@@ -814,11 +890,72 @@ export const api = {
       { method: 'DELETE', ...(signal ? { signal } : {}) }
     ),
 
-  rollbackProject: (id: string, targetVersion: number) =>
-    reqJson<{ project: ProjectDetail }>(`/api/projects/${id}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify({ targetVersion })
-    }),
+  rollback: (
+    projectId: string,
+    targetVersion: number,
+    meta?: { commitTitle?: string; changelog?: string }
+  ) =>
+    reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/rollback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetVersion,
+          ...(meta?.commitTitle?.trim() ? { commitTitle: meta.commitTitle.trim() } : {}),
+          ...(meta?.changelog?.trim() ? { changelog: meta.changelog.trim() } : {})
+        })
+      }
+    ),
+
+  rollbackProject: (
+    id: string,
+    targetVersion: number,
+    meta?: { commitTitle?: string; changelog?: string }
+  ) =>
+    reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
+      `/api/projects/${encodeURIComponent(id)}/rollback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetVersion,
+          ...(meta?.commitTitle?.trim() ? { commitTitle: meta.commitTitle.trim() } : {}),
+          ...(meta?.changelog?.trim() ? { changelog: meta.changelog.trim() } : {})
+        })
+      }
+    ),
+
+  getVersionDiff: (projectId: string, versionNum: number, signal?: AbortSignal) =>
+    reqJson<{ diff: VersionDiffPayload }>(
+      `/api/projects/${encodeURIComponent(projectId)}/versions/${versionNum}/diff`,
+      signal ? { signal } : undefined
+    ),
+
+  updateVersionMeta: (
+    projectId: string,
+    versionNum: number,
+    patch: { commitTitle?: string; changelog?: string }
+  ) =>
+    reqJson<{ version: VersionItem }>(
+      `/api/projects/${encodeURIComponent(projectId)}/versions/${versionNum}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }
+    ),
+
+  getVersionPanorama: (projectId: string, versionNum: number, signal?: AbortSignal) =>
+    reqJson<{
+      versionNum: number;
+      entryFile: string;
+      panorama: ProjectDetail['panorama'];
+      domDigest: PageDomDigest[];
+    }>(
+      `/api/projects/${encodeURIComponent(projectId)}/versions/${versionNum}/panorama`,
+      signal ? { signal } : undefined
+    ),
+
+  getVersionDownloadUrl: (projectId: string, versionNum: number) =>
+    `/api/projects/${encodeURIComponent(projectId)}/download?version=${versionNum}`,
 
   updatePinStatus: (projectId: string, pinId: string, status: 'open' | 'resolved' | 'synced') =>
     reqJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/pins/${pinId}`, {

@@ -12,7 +12,8 @@ import { getConfigValue } from '../configService';
 import { isRiskBlacklisted } from '../riskBlacklist';
 import { checkDiskFreeze, getUserEffectiveQuota } from '../quotaService';
 import { CONFIG, isIsolatedPreviewOrigin, isPreviewHost } from '../config';
-import { claimStagingIntoProject, publishPrototypeBuffer, publishPrototypeFile, PublishError } from '../publishService';
+import { claimStagingIntoProject, publishPrototypeBuffer, publishPrototypeFile, PublishError, revertVersion } from '../publishService';
+import { ensureVersionManifestAndDiff, fallbackTitle, SourceChannel, timelineColumns, versionDetails } from '../versionDiff';
 import { resolveBaseUrl } from '../urls';
 import { Account, accountBlocked, BlockedAccount, hashToken, headerToken, patFailureKey, touchPatLastUsed, verifyPat } from '../pat';
 import { authenticateShareProject, generateShareKey, resetShareKeyUsage, shareFailureKey, touchShareKeyUsed } from '../sharePull';
@@ -450,12 +451,12 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
     grantOwnerPreviewCookie(res, projectRow.id, projectRow.passcode);
   }
   const versions = await db.query<any>(
-    `SELECT id, version_num, original_filename, entry_file, file_count, size_bytes, panorama_json, dom_digest_json, changelog, created_at
+    `SELECT ${timelineColumns}
      FROM project_versions WHERE project_id = ? AND is_purged = FALSE ORDER BY version_num DESC`,
     [projectRow.id]
   );
-  const currentVer =
-    versions.find(v => v.version_num === projectRow.current_version) || versions[0];
+  const selected = versions.find(v => v.version_num === projectRow.current_version) || versions[0];
+  const currentVer = selected && await db.get('SELECT entry_file,panorama_json,dom_digest_json FROM project_versions WHERE project_id=? AND version_num=?',[projectRow.id,selected.version_num]);
 
   const pins = await db.query<any>(
     `SELECT id, version_num, pin_index, page_path, x_percent, y_percent,
@@ -512,15 +513,7 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
     totalViews: projectRow.total_views,
     createdAt: projectRow.created_at,
     updatedAt: projectRow.updated_at,
-    versions: versions.map(v => ({
-      versionNum: v.version_num,
-      originalFilename: v.original_filename,
-      entryFile: v.entry_file,
-      fileCount: v.file_count,
-      sizeBytes: v.size_bytes,
-      changelog: v.changelog,
-      createdAt: v.created_at
-    })),
+    versions: versions.map(versionDetails),
     panorama,
     domDigest: currentVer ? JSON.parse(currentVer.dom_digest_json) : [],
     unreadPins: pins.filter(p => !p.owner_seen_at && p.status === 'open').length,
@@ -548,16 +541,19 @@ async function handleIncomingPackage(
   source: Buffer|string,
   originalFilename: string,
   targetProjectId?: string,
-  changelog?: string
+  changelog?: string,
+  commitTitle?: string,
+  sourceChannel: SourceChannel = 'web',
+  preferredName?: string
 ) {
   try {
-    const input={user:req.user,originalFilename,targetProjectId,changelog};
+    const input={user:req.user,originalFilename,targetProjectId,changelog,commitTitle,sourceChannel,preferredName};
     const outcome = typeof source==='string' ? await publishPrototypeFile({...input,filePath:source}).finally(()=>fs.promises.rm(source,{force:true})) : await publishPrototypeBuffer({...input,buffer:source});
     if (outcome.requiresAuth) return res.json({...outcome,...skipReport(outcome.summary)});
     await outcome.finalizePrd();
     const db = await getDb();
     const project = await buildFullProjectPayload(db, await db.get('SELECT * FROM projects WHERE id=?',[outcome.project.id]), req, res);
-    return res.json({requiresAuth:false, project,...skipReport(outcome)});
+    return res.json({requiresAuth:false, project,versionMeta:outcome.versionMeta,...skipReport(outcome)});
   } catch (error) {
     if (error instanceof PublishError) return res.status(uploadErrorStatus(error.message)).json({error:error.message, message:error.detail});
     throw error;
@@ -820,7 +816,7 @@ async function mcpUploadHandler(req:Request,res:Response,next:express.NextFuncti
     }
     if(!received) throw new Error('INVALID_ARCHIVE');
     const filePath=tmp;
-    const result=await withHeavySlot(()=>publishPrototypeFile({user,filePath,originalFilename,targetProjectId:ticket.target_project_id,preferredName:meta.name,changelog:meta.changelog,shareToolbarEnabled:meta.shareToolbarEnabled,shareAiChatEnabled:meta.shareAiChatEnabled}));
+    const result=await withHeavySlot(()=>publishPrototypeFile({user,filePath,originalFilename,targetProjectId:ticket.target_project_id,preferredName:meta.name,changelog:meta.changelog,commitTitle:meta.commitTitle,sourceChannel:'mcp',shareToolbarEnabled:meta.shareToolbarEnabled,shareAiChatEnabled:meta.shareAiChatEnabled}));
     const payload=await finishPush(user.id,resolveBaseUrl(req),result,!ticket.target_project_id);
     await fs.promises.rm(tmp,{force:true}); tmp=undefined;
     await (await getDb()).run("UPDATE mcp_upload_tickets SET status='done',result_json=?,bytes_received=? WHERE id=?",[JSON.stringify(payload),received,ticketId]);
@@ -845,7 +841,9 @@ apiRouter.post('/upload', createRateLimiter('upload'),diskGuard, parseUpload, as
     const originalFilename = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
     const projectId = req.body?.projectId ? String(req.body.projectId) : undefined;
     const changelog = req.body?.changelog ? String(req.body.changelog) : undefined;
-    return await handleIncomingPackage(req, res, req.file.path, originalFilename, projectId, changelog);
+    const preferredName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) || undefined : undefined;
+    if (!validCommitFields(req.body)) return res.status(400).json({error:'INVALID_COMMIT_METADATA'});
+    return await handleIncomingPackage(req, res, req.file.path, originalFilename, projectId, changelog,req.body?.commitTitle,'web',preferredName);
   } catch (err: any) {
     const code = err?.message || 'UPLOAD_PARSE_ERROR';
     const msgMap: Record<string, string> = {
@@ -876,7 +874,7 @@ apiRouter.post('/upload/sample', createRateLimiter('upload_sample'),diskGuard, a
       sampleBuf,
       'crm-leads-pool-v2.zip',
       projectId,
-      req.body?.changelog || undefined
+      typeof req.body?.changelog === 'string' ? req.body.changelog : undefined,'初始化官方示例原型','sample'
     );
   } catch (err: any) {
     const code = /^[A-Z_]+$/.test(err?.message) ? err.message : 'SAMPLE_BUILD_ERROR';
@@ -886,12 +884,13 @@ apiRouter.post('/upload/sample', createRateLimiter('upload_sample'),diskGuard, a
 
 apiRouter.post('/projects/claim', requireAuth, async (req: AuthedRequest, res) => {
   const stagingToken = String(req.body?.stagingToken || '');
+  const preferredName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) || undefined : undefined;
   if (!stagingToken) {
     return res.status(400).json({ error: 'MISSING_STAGING_TOKEN' });
   }
   const db = await getDb();
   try {
-    const projRow = await claimStagingIntoProject(db, req.user!, stagingToken);
+    const projRow = await claimStagingIntoProject(db, req.user!, stagingToken, preferredName);
     if (!projRow) {
       return res.status(404).json({ error: 'STAGING_EXPIRED', message: '暂存原型包已过期或已被认领' });
     }
@@ -908,6 +907,8 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
   const db = await getDb();
   const rows = await db.query<any>(
     `SELECT p.*, v.entry_file AS version_entry_file, v.panorama_json AS version_panorama_json,
+            v.commit_title,v.changelog,v.version_num,v.source_channel,v.created_at AS latest_version_at,
+            (SELECT COUNT(*) FROM project_versions pv WHERE pv.project_id=p.id AND pv.is_purged=FALSE) AS version_count,
             (SELECT COUNT(*) FROM review_pins r
              WHERE r.project_id = p.id AND r.is_hidden = FALSE AND r.deleted_at IS NULL AND r.owner_seen_at IS NULL AND r.status = 'open') AS unread_pins
      FROM projects p
@@ -923,6 +924,7 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
     quota,
     projects: rows.map(r => {
       const panorama = ensurePanorama(r.version_panorama_json ?? {}, r.version_entry_file || 'index.html');
+      const realPageCount = new Set(panorama.nodes.filter(n => n.kind !== 'ai_edge' && !n.id.startsWith('__')).map(n => n.path)).size;
       return {
       id: r.id,
       slug: r.slug,
@@ -936,6 +938,8 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
       expiryDays: r.expiry_days,
       totalViews: r.total_views,
       unreadPins: Number(r.unread_pins) || 0,
+      pageCount: realPageCount, versionCount:Number(r.version_count),latestCommitTitle:fallbackTitle(r),
+      latestSourceChannel:r.source_channel || 'web',latestVersionAt:r.latest_version_at == null ? null : Number(r.latest_version_at),
       requirementCount: panorama.requirements.length,
       requirements: toRequirementBriefs(panorama.requirements),
       updatedAt: r.updated_at
@@ -985,7 +989,8 @@ async function sendVersionZip(res: Response, projectSlug: string, projectName: s
   }
 }
 
-apiRouter.get('/projects/:id', requireAuth, async (req: AuthedRequest, res) => {
+apiRouter.get('/projects/:id', requireAuth, async (req: AuthedRequest, res,next) => {
+  try {
   const db = await getDb();
   const row = await db.get<any>(
     `SELECT * FROM projects WHERE id = ? AND owner_id = ? AND status = 'active'`,
@@ -996,6 +1001,55 @@ apiRouter.get('/projects/:id', requireAuth, async (req: AuthedRequest, res) => {
   }
   const payload = await buildFullProjectPayload(db, row, req, res);
   return res.json({ project: payload });
+  } catch (error) { next(error); }
+});
+
+function validCommitFields(body: {commitTitle?:unknown; changelog?:unknown} | undefined) {
+  return (body?.commitTitle === undefined || (typeof body.commitTitle === 'string' && body.commitTitle.length <= 200)) &&
+    (body?.changelog === undefined || (typeof body.changelog === 'string' && body.changelog.length <= 500));
+}
+
+async function ownedTimelineVersion(req: AuthedRequest, res: Response, includePurged = false) {
+  const versionNum = Number(req.params.versionNum);
+  if (!/^[1-9]\d*$/.test(req.params.versionNum) || !Number.isSafeInteger(versionNum) || versionNum > 2147483647) {
+    res.status(400).json({error:'INVALID_VERSION'}); return;
+  }
+  const db = await getDb();
+  const row = await db.get(`SELECT v.* FROM project_versions v JOIN projects p ON p.id=v.project_id
+    WHERE p.owner_id=? AND p.id=? AND p.status='active' AND p.deleted_at IS NULL AND v.version_num=? ${includePurged ? '' : 'AND v.is_purged=FALSE'}`,[req.user!.id,req.params.id,versionNum]);
+  if (!row) { res.status(404).json({error:'VERSION_NOT_FOUND'}); return; }
+  return {row,db};
+}
+
+apiRouter.get('/projects/:id/versions/:versionNum/diff', requireAuth, async (req: AuthedRequest,res,next) => {
+  try {
+    res.set('Cache-Control','private, no-store');
+    const owned = await ownedTimelineVersion(req,res,true);
+    if (owned) res.json({diff:await ensureVersionManifestAndDiff(owned.db,owned.row.project_id,owned.row,{persist:!(await getConfigValue<boolean>('site.maintenance_enabled'))})});
+  } catch (error) { next(error); }
+});
+apiRouter.get('/projects/:id/versions/:versionNum/panorama', requireAuth, async (req: AuthedRequest,res,next) => {
+  try {
+    res.set('Cache-Control','private, no-store');
+    const owned = await ownedTimelineVersion(req,res);
+    if (!owned) return;
+    const {row} = owned;
+    res.json({versionNum:row.version_num,entryFile:row.entry_file,panorama:ensurePanorama(row.panorama_json,row.entry_file),domDigest:JSON.parse(row.dom_digest_json || '[]')});
+  } catch (error) { next(error); }
+});
+apiRouter.patch('/projects/:id/versions/:versionNum', requireAuth, async (req: AuthedRequest,res,next) => {
+  try {
+    res.set('Cache-Control','private, no-store');
+    const {commitTitle,changelog} = req.body ?? {};
+    if (!validCommitFields(req.body) || (commitTitle === undefined && changelog === undefined) || commitTitle?.trim() === '') return res.status(400).json({error:'INVALID_COMMIT_METADATA'});
+    const owned = await ownedTimelineVersion(req,res);
+    if (!owned) return;
+    const {db,row} = owned;
+    await db.run('UPDATE project_versions SET commit_title=COALESCE(?,commit_title),changelog=COALESCE(?,changelog) WHERE id=? AND is_purged=FALSE',[commitTitle?.trim() ?? null,changelog?.replace(/\r\n?/g,'\n').trim() ?? null,row.id]);
+    const updated = await db.get(`SELECT ${timelineColumns} FROM project_versions WHERE id=? AND is_purged=FALSE`,[row.id]);
+    if (!updated) return res.status(404).json({error:'VERSION_NOT_FOUND'});
+    res.json({version:versionDetails(updated)});
+  } catch (error) { next(error); }
 });
 
 apiRouter.patch('/projects/:id/panorama-layout', requireAuth, async (req: AuthedRequest, res, next) => {
@@ -1086,7 +1140,8 @@ apiRouter.delete('/projects/:id', requireAuth, async (req: AuthedRequest, res) =
   return res.json({ ok: true, quota });
 });
 
-apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest, res) => {
+apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest, res,next) => {
+  try {
   const db = await getDb();
   const row = await db.get<any>(
     `SELECT * FROM projects WHERE id = ? AND owner_id = ? AND status = 'active'`,
@@ -1174,6 +1229,7 @@ apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest
   const updated = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [row.id]);
   const payload = await buildFullProjectPayload(db, updated, req, res);
   return res.json({ project: payload });
+  } catch (error) { next(error); }
 });
 
 const keyManagementPath = '/projects/:id/source-pull-key';
@@ -1213,31 +1269,22 @@ apiRouter.delete(keyManagementPath, requireAuth, async (req: AuthedRequest, res,
   } catch (error) { next(error); }
 });
 
-apiRouter.post('/projects/:id/rollback', requireAuth, async (req: AuthedRequest, res) => {
-  const targetVersion = Number(req.body?.targetVersion);
-  const db = await getDb();
-  const row = await db.get<any>(
-    `SELECT * FROM projects WHERE id = ? AND owner_id = ? AND status = 'active'`,
-    [req.params.id, req.user!.id]
-  );
-  if (!row) return res.status(404).json({ error: 'NOT_FOUND' });
-
-  const verRow = await db.transaction(async session => {
-    const project = await session.get(`SELECT id FROM projects WHERE id=? AND owner_id=? AND status='active'${db.engine==='postgres'?' FOR UPDATE':''}`,[row.id,req.user!.id]);
-    if (!project) return null;
-    const version = await session.get('SELECT * FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE',[row.id,targetVersion]);
-    if (version) await session.run('UPDATE projects SET current_version=?,updated_at=? WHERE id=?',[targetVersion,Date.now(),row.id]);
-    return version;
-  });
-  if (!verRow) {
-    return res.status(404).json({ error: 'VERSION_NOT_FOUND', message: '目标历史版本不存在' });
+apiRouter.post('/projects/:id/rollback', requireAuth, createRateLimiter('upload'),diskGuard, async (req: AuthedRequest, res,next) => {
+  const targetVersion = req.body?.targetVersion;
+  if (typeof targetVersion !== 'number' || !Number.isSafeInteger(targetVersion) || targetVersion < 1 || targetVersion > 2147483647) return res.status(400).json({error:'INVALID_VERSION'});
+  if (!validCommitFields(req.body)) return res.status(400).json({error:'INVALID_COMMIT_METADATA'});
+  try {
+    const db = await getDb();
+    const newVersion = await revertVersion(db,req.user!.id,req.params.id,targetVersion,req.body.commitTitle,req.body.changelog);
+    const updated = (await db.get('SELECT * FROM projects WHERE id=?',[req.params.id]))!;
+    await regeneratePrdPreservingManual(db,updated,newVersion);
+    res.json({project:await buildFullProjectPayload(db,updated,req,res),rolledBackTo:targetVersion,newVersion});
+  } catch (error) {
+    const code = (error as Error).message;
+    if (code === 'VERSION_NOT_FOUND' || code === 'PROJECT_NOT_FOUND') return res.status(404).json({error:code});
+    if (['ALREADY_CURRENT_VERSION','DISK_FROZEN','VERSION_QUOTA_EXCEEDED','STORAGE_QUOTA_EXCEEDED'].includes(code)) return res.status(uploadErrorStatus(code)).json({error:code});
+    next(error);
   }
-
-  await regeneratePrdPreservingManual(db,row,targetVersion,verRow);
-
-  const updated = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [row.id]);
-  const payload = await buildFullProjectPayload(db, updated, req, res);
-  return res.json({ project: payload });
 });
 
 // ==================== Review Pins, PRD & AI Q&A Routes ====================

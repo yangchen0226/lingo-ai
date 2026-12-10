@@ -13,44 +13,47 @@ import {
   ProjectTreePayload,
   QuotaInfo,
   resolvePanoramaRequirements,
-  resolveSourcePull,
   ReviewPin,
   SiteMeta,
   StagingSummary,
-  UserProfile
+  UserProfile,
+  VersionItem
 } from './api';
 import { I18N, Lang } from './i18n';
 import { Icon, LingoGem } from './Icons';
 import { PanoramaGraph } from './PanoramaGraph';
-import { ProjectTree } from './ProjectTree';
 import { ReviewsWorkspace } from './ReviewsWorkspace';
 import { PrdWorkspace } from './PrdWorkspace';
 import { ReviewSpotlight } from './ReviewSpotlight';
 import { McpConnectModal } from './McpConnectModal';
 import { McpSkillPage } from './McpSkillPage';
 import { SourcePullModal } from './SourcePullModal';
+import { ProjectsWorkspace, ProjectSubTab } from './ProjectsWorkspace';
+import { CanvasSidebar, CanvasRailTab } from './CanvasSidebar';
+import { formatFileSize } from './GitVersionTimeline';
 import { editionInfo, hasCapability, loadCloudExtensions, setEditionInfo } from './edition';
 
-function ProjectTreeTriggerIcon() {
-  return (
-    <svg
-      className="lg-icon lg-tree-trigger-icon"
-      width={14}
-      height={14}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.3l1.7 2H19.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5v-11z" />
-      <path d="M8 12h4" />
-      <path d="M8 15h7" />
-    </svg>
-  );
+type NavTab = 'projects' | 'deploy' | 'canvas' | 'reviews' | 'prd';
+
+const LAST_PROJECT_STORAGE_KEY = 'lingo_last_project_id';
+const LAST_OPENED_MAP_STORAGE_KEY = 'lingo_last_opened_map';
+
+function readLastOpenedMap(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(LAST_OPENED_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, number>;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return {};
+}
+
+function stripFileExt(filename: string): string {
+  return filename.replace(/\.(zip|html|htm)$/i, '').trim();
 }
 
 function ScannableQrSvg({ value, size = 112 }: { value: string; size?: number }) {
@@ -187,23 +190,47 @@ export function App() {
   const activeProjectRef = useRef<ProjectDetail | null>(activeProject);
   activeProjectRef.current = activeProject;
 
-  const [navTab, setNavTab] = useState<'deploy' | 'canvas' | 'reviews' | 'prd'>('deploy');
-  const [showNewDeployDropzone, setShowNewDeployDropzone] = useState(false);
+  const [navTab, setNavTab] = useState<NavTab>('deploy');
+  const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>('overview');
+  const [lastOpenedMap, setLastOpenedMap] = useState<Record<string, number>>(() =>
+    readLastOpenedMap()
+  );
+
+  // Pure New-Project Deploy Tab state
+  const [deployFile, setDeployFile] = useState<File | null>(null);
+  const [deployProjectName, setDeployProjectName] = useState('');
+  const [deployCommitTitle, setDeployCommitTitle] = useState('');
+  const [deployChangelog, setDeployChangelog] = useState('');
+  const [deployReceipt, setDeployReceipt] = useState<ProjectDetail | null>(null);
+  const [deployReceiptMcpOpen, setDeployReceiptMcpOpen] = useState(false);
+
+  // Hot-Update Upload Modal state (v{N+1})
+  const [showHotUpdateModal, setShowHotUpdateModal] = useState(false);
+  const [hotUpdateFile, setHotUpdateFile] = useState<File | null>(null);
+  const [hotUpdateCommitTitle, setHotUpdateCommitTitle] = useState('');
+  const [hotUpdateChangelog, setHotUpdateChangelog] = useState('');
+  const [hotUpdateDragging, setHotUpdateDragging] = useState(false);
+
+  // Canvas Docked Left Rail & Historical Version Preview state
+  const [previewVersion, setPreviewVersion] = useState<number | null>(null);
+  const [historicalPanorama, setHistoricalPanorama] = useState<{
+    key: string;
+    entryFile: string;
+    panorama: ProjectDetail['panorama'];
+  } | null>(null);
+  const [railTabPanorama, setRailTabPanorama] = useState<CanvasRailTab>('structure');
+  const [railTabLive, setRailTabLive] = useState<CanvasRailTab>('git');
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
+
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Popovers, Project Tree & Modals (progressive disclosure — keeps main canvas calm & minimal)
-  const [showProjectTree, setShowProjectTree] = useState(false);
-  const [projectTreePinned, setProjectTreePinned] = useState(false);
-  const projectTreePinnedRef = useRef(projectTreePinned);
-  projectTreePinnedRef.current = projectTreePinned;
-
+  // Popovers & Modals
   const [showProjectPopover, setShowProjectPopover] = useState(false);
   const [showUserPopover, setShowUserPopover] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showSetPwdModal, setShowSetPwdModal] = useState(false);
   const [showMcpModal, setShowMcpModal] = useState(false);
   const [showSourcePullModal, setShowSourcePullModal] = useState(false);
@@ -244,16 +271,10 @@ export function App() {
   const focusSeqRef = useRef(0);
   const switchSeqRef = useRef(0);
   const treeCacheRef = useRef<Record<string, ProjectTreePayload>>({});
-  const [treeCache, setTreeCache] = useState<Record<string, ProjectTreePayload>>({});
-  const [loadingTreeIds, setLoadingTreeIds] = useState<Record<string, boolean>>({});
-  const [treeErrors, setTreeErrors] = useState<Record<string, string | null>>({});
   const treeEpochRef = useRef<Map<string, number>>(new Map());
   const treeAbortRef = useRef<Map<string, AbortController>>(new Map());
 
   // Settings form state
-  const [settingsName, setSettingsName] = useState('');
-  const [settingsSlug, setSettingsSlug] = useState('');
-  const [settingsWatermark, setSettingsWatermark] = useState('');
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const settingsBusyRef = useRef(false);
@@ -350,13 +371,54 @@ export function App() {
     setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 2800);
   };
 
-  const closePopovers = (forceCloseTree = false) => {
+  const recordProjectOpened = (projectId: string) => {
+    if (!projectId) return;
+    const now = Date.now();
+    try {
+      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, projectId);
+    } catch {
+      // Ignore storage errors
+    }
+    setLastOpenedMap(prev => {
+      const fromStorage = readLastOpenedMap();
+      const merged: Record<string, number> = { ...fromStorage };
+      for (const [id, ts] of Object.entries(prev)) {
+        if (typeof ts === 'number' && Number.isFinite(ts)) {
+          merged[id] = Math.max(merged[id] || 0, ts);
+        }
+      }
+      merged[projectId] = Math.max(merged[projectId] || 0, now);
+      try {
+        window.localStorage.setItem(LAST_OPENED_MAP_STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // Ignore storage errors
+      }
+      return merged;
+    });
+  };
+
+  const closePopovers = () => {
     setShowProjectPopover(false);
     setShowUserPopover(false);
-    if (forceCloseTree || !projectTreePinnedRef.current) {
-      setShowProjectTree(false);
-      if (forceCloseTree) setProjectTreePinned(false);
-    }
+  };
+
+  const openHotUpdateModal = () => {
+    if (!activeProject) return;
+    closePopovers();
+    setHotUpdateFile(null);
+    setHotUpdateCommitTitle('');
+    setHotUpdateChangelog('');
+    setHotUpdateDragging(false);
+    setShowHotUpdateModal(true);
+  };
+
+  const closeHotUpdateModal = () => {
+    if (uploading) return;
+    setShowHotUpdateModal(false);
+    setHotUpdateFile(null);
+    setHotUpdateCommitTitle('');
+    setHotUpdateChangelog('');
+    setHotUpdateDragging(false);
   };
 
   const openMcpModal = () => {
@@ -387,6 +449,14 @@ export function App() {
 
   const syncProjectSummaryInList = (updatedProject: ProjectDetail) => {
     const targetId = updatedProject.id;
+    const latestVer =
+      updatedProject.versions.find(v => v.versionNum === updatedProject.currentVersion) ||
+      updatedProject.versions[0];
+    const realPages = new Set<string>();
+    for (const node of updatedProject.panorama.nodes) {
+      if (node.kind === 'ai_edge' || node.id.startsWith('__')) continue;
+      realPages.add(node.path);
+    }
     setProjects(prev =>
       prev.map(item =>
         item.id === targetId
@@ -403,7 +473,12 @@ export function App() {
               expiryDays: updatedProject.expiryDays,
               totalViews: updatedProject.totalViews,
               unreadPins: updatedProject.unreadPins,
-              updatedAt: updatedProject.updatedAt
+              updatedAt: updatedProject.updatedAt,
+              pageCount: realPages.size || item.pageCount,
+              versionCount: updatedProject.versions.length,
+              ...(latestVer?.commitTitle ? { latestCommitTitle: latestVer.commitTitle } : {}),
+              ...(latestVer?.sourceChannel ? { latestSourceChannel: latestVer.sourceChannel } : {}),
+              ...(latestVer?.createdAt ? { latestVersionAt: latestVer.createdAt } : {})
             }
           : item
       )
@@ -483,14 +558,15 @@ export function App() {
   const openMcpGuide = () => {
     guideNavSeqRef.current += 1;
     mcpGuideOpenRef.current = true;
-    closePopovers(true);
+    closePopovers();
     setShowQrModal(false);
-    setShowSettingsModal(false);
     setShowSetPwdModal(false);
     setShowMcpModal(false);
     setShowSourcePullModal(false);
+    setShowHotUpdateModal(false);
     setConfirmDialog(null);
     setPageNotesOpen(false);
+    setMobileRailOpen(false);
     if (typeof window !== 'undefined' && !isMcpGuidePath(window.location.pathname)) {
       window.history.pushState(null, '', '/mcp-guide');
     }
@@ -516,12 +592,6 @@ export function App() {
     return nextEpoch;
   }
 
-  function isAbortError(err: unknown, signal?: AbortSignal): boolean {
-    if (signal?.aborted) return true;
-    if (!err || typeof err !== 'object') return false;
-    return (err as { name?: string }).name === 'AbortError';
-  }
-
   function invalidateTreeCache(projectId?: string) {
     if (!projectId) {
       const affectedIds = new Set<string>([
@@ -537,9 +607,6 @@ export function App() {
       }
       treeAbortRef.current.clear();
       treeCacheRef.current = {};
-      setTreeCache({});
-      setLoadingTreeIds({});
-      setTreeErrors({});
       return;
     }
 
@@ -553,60 +620,6 @@ export function App() {
       const next = { ...treeCacheRef.current };
       delete next[projectId];
       treeCacheRef.current = next;
-      setTreeCache(next);
-    }
-    setLoadingTreeIds(prev => {
-      if (!prev[projectId]) return prev;
-      const next = { ...prev };
-      delete next[projectId];
-      return next;
-    });
-    setTreeErrors(prev => {
-      if (!(projectId in prev)) return prev;
-      const next = { ...prev };
-      delete next[projectId];
-      return next;
-    });
-  }
-
-  async function loadProjectTree(projectId: string, force = false) {
-    if (!projectId) return;
-    if (!force && treeCacheRef.current[projectId]) return;
-    if (!force && treeAbortRef.current.has(projectId)) return;
-
-    if (force) {
-      const prevController = treeAbortRef.current.get(projectId);
-      if (prevController) {
-        treeAbortRef.current.delete(projectId);
-        prevController.abort();
-      }
-    }
-
-    const myEpoch = bumpTreeEpoch(projectId);
-    const controller = new AbortController();
-    treeAbortRef.current.set(projectId, controller);
-
-    setLoadingTreeIds(prev => ({ ...prev, [projectId]: true }));
-    setTreeErrors(prev => ({ ...prev, [projectId]: null }));
-    try {
-      const payload = await api.getProjectTree(projectId, controller.signal);
-      if (controller.signal.aborted || treeEpochRef.current.get(projectId) !== myEpoch) {
-        return;
-      }
-      treeCacheRef.current = { ...treeCacheRef.current, [projectId]: payload };
-      setTreeCache(treeCacheRef.current);
-    } catch (err: any) {
-      if (isAbortError(err, controller.signal) || treeEpochRef.current.get(projectId) !== myEpoch) {
-        return;
-      }
-      setTreeErrors(prev => ({ ...prev, [projectId]: err?.message || 'Load failed' }));
-    } finally {
-      if (treeAbortRef.current.get(projectId) === controller) {
-        treeAbortRef.current.delete(projectId);
-      }
-      if (treeEpochRef.current.get(projectId) === myEpoch) {
-        setLoadingTreeIds(prev => ({ ...prev, [projectId]: false }));
-      }
     }
   }
 
@@ -649,11 +662,13 @@ export function App() {
     version: number,
     targetRoute: string,
     locatePin?: string | null,
-    passcodeEnabled?: boolean
+    passcodeEnabled?: boolean,
+    forceVersionedMount = false
   ): string {
     const useIsolated = canUseIsolatedPreview(passcodeEnabled);
     const origin = useIsolated ? siteMeta.previewOrigin.replace(/\/$/, '') : window.location.origin;
-    const safePrefix = useIsolated
+    const useVersionedMount = useIsolated || forceVersionedMount;
+    const safePrefix = useVersionedMount
       ? `/s/${encodeURIComponent(slug)}/__v${version}/`
       : `/s/${encodeURIComponent(slug)}/`;
     const base = `${origin}${safePrefix}`;
@@ -668,7 +683,7 @@ export function App() {
       url = new URL('index.html', base);
     }
     url.searchParams.set('embed', '1');
-    if (useIsolated) {
+    if (useVersionedMount) {
       url.searchParams.delete('v');
     } else {
       url.searchParams.set('v', String(version));
@@ -733,6 +748,7 @@ export function App() {
 
   const clearAuthSessionState = () => {
     authReqSeqRef.current += 1;
+    switchSeqRef.current += 1;
     pwdReqSeqRef.current += 1;
     settingsPatchSeqRef.current += 1;
     activeSettingsPatchSeqRef.current = 0;
@@ -751,12 +767,18 @@ export function App() {
     setActiveProject(null);
     setSelectedRequirementId(null);
     setFocusRequest(null);
-    setShowProjectTree(false);
-    setProjectTreePinned(false);
+    setPreviewVersion(null);
+    setHistoricalPanorama(null);
+    setMobileRailOpen(false);
+    setDeployFile(null);
+    setDeployProjectName('');
+    setDeployCommitTitle('');
+    setDeployChangelog('');
+    setDeployReceipt(null);
+    setShowHotUpdateModal(false);
     setShowProjectPopover(false);
     setShowUserPopover(false);
     setShowQrModal(false);
-    setShowSettingsModal(false);
     setShowSetPwdModal(false);
     setShowMcpModal(false);
     setShowSourcePullModal(false);
@@ -897,15 +919,26 @@ export function App() {
           if (authReqSeqRef.current !== seq) return;
           setProjects(list.projects);
           setQuota(list.quota);
+          setNavTab('projects');
           unreadTotalRef.current = list.projects.reduce(
             (sum, item) => sum + (item.unreadPins || 0),
             0
           );
           if (list.projects.length > 0) {
-            const detail = await api.getProject(list.projects[0].id);
-            if (authReqSeqRef.current !== seq) return;
+            const selSeq = switchSeqRef.current;
+            let lastId: string | null = null;
+            try {
+              lastId = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
+            } catch {
+              lastId = null;
+            }
+            const targetId =
+              (lastId && list.projects.some(p => p.id === lastId) ? lastId : list.projects[0].id);
+            const detail = await api.getProject(targetId);
+            if (authReqSeqRef.current !== seq || switchSeqRef.current !== selSeq) return;
             applyProjectUpdate(detail.project);
             resetLiveRoute(detail.project.entryFile);
+            recordProjectOpened(detail.project.id);
           }
         }
       } catch {
@@ -925,6 +958,17 @@ export function App() {
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === AUTH_LOGOUT_STORAGE_KEY && ev.newValue) {
         handleRemoteLogout(ev.newValue);
+      } else if (ev.key === LAST_OPENED_MAP_STORAGE_KEY) {
+        const remote = readLastOpenedMap();
+        setLastOpenedMap(prev => {
+          const merged: Record<string, number> = { ...prev };
+          for (const [id, ts] of Object.entries(remote)) {
+            if (typeof ts === 'number' && Number.isFinite(ts)) {
+              merged[id] = Math.max(merged[id] || 0, ts);
+            }
+          }
+          return merged;
+        });
       }
     };
 
@@ -995,13 +1039,14 @@ export function App() {
       mcpGuideOpenRef.current = nextOpen;
       setMcpGuideOpen(nextOpen);
       if (nextOpen) {
-        closePopovers(true);
+        closePopovers();
         setShowQrModal(false);
-        setShowSettingsModal(false);
         setShowSetPwdModal(false);
         setShowSourcePullModal(false);
+        setShowHotUpdateModal(false);
         setConfirmDialog(null);
         setPageNotesOpen(false);
+        setMobileRailOpen(false);
       } else {
         pendingOpenMcpModalAfterLoginRef.current = false;
       }
@@ -1045,8 +1090,6 @@ export function App() {
           document.activeElement &&
           projectTreeAnchorRef.current.contains(document.activeElement)
       );
-      setShowProjectTree(false);
-      setProjectTreePinned(false);
       setShowProjectPopover(false);
       if (focusInsideTree) {
         guideMobileBackRef.current?.focus({ preventScroll: true });
@@ -1192,12 +1235,42 @@ export function App() {
   }, [
     activeProject?.id,
     activeProject?.currentVersion,
+    previewVersion,
     activeProject?.passcodeEnabled,
     useIsolatedPreview
   ]);
 
+  // Fetch version-specific panorama whenever previewing a historical version
   useEffect(() => {
-    if (navTab === 'deploy') {
+    if (
+      !activeProject ||
+      previewVersion === null ||
+      previewVersion === activeProject.currentVersion
+    ) {
+      setHistoricalPanorama(null);
+      return;
+    }
+    const targetKey = `${activeProject.id}:v${previewVersion}`;
+    const controller = new AbortController();
+    api
+      .getVersionPanorama(activeProject.id, previewVersion, controller.signal)
+      .then(res => {
+        if (controller.signal.aborted) return;
+        setHistoricalPanorama({
+          key: targetKey,
+          entryFile: res.entryFile,
+          panorama: res.panorama
+        });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setHistoricalPanorama(prev => (prev?.key === targetKey ? null : prev));
+      });
+    return () => controller.abort();
+  }, [activeProject?.id, activeProject?.currentVersion, previewVersion]);
+
+  useEffect(() => {
+    if (navTab === 'deploy' || navTab === 'projects') {
       setSpotlightFocusSeq(0);
     }
   }, [navTab]);
@@ -1206,10 +1279,17 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
-        if (showMcpModalRef.current || showSourcePullModalRef.current || mcpGuideOpenRef.current) return;
+        if (
+          showMcpModalRef.current ||
+          showSourcePullModalRef.current ||
+          mcpGuideOpenRef.current ||
+          showHotUpdateModal
+        ) {
+          return;
+        }
         e.preventDefault();
         if (activeProject) {
-          if (navTab === 'deploy') setNavTab('canvas');
+          if (navTab === 'deploy' || navTab === 'projects') setNavTab('canvas');
           closePopovers();
           setSpotlightFocusSeq(seq => seq + 1);
         }
@@ -1217,11 +1297,10 @@ export function App() {
         if (showMcpModalRef.current || showSourcePullModalRef.current) return;
         setShowProjectPopover(false);
         setShowUserPopover(false);
-        if (!projectTreePinnedRef.current) {
-          setShowProjectTree(false);
-        }
         setShowQrModal(false);
-        setShowSettingsModal(false);
+        if (showHotUpdateModal && !uploading) {
+          setShowHotUpdateModal(false);
+        }
         if (showSetPwdModalRef.current && !pwdModalBusyRef.current) {
           pwdReqSeqRef.current += 1;
           setShowSetPwdModal(false);
@@ -1232,21 +1311,15 @@ export function App() {
         }
         setConfirmDialog(null);
         setPageNotesOpen(false);
+        setMobileRailOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeProject, navTab]);
+  }, [activeProject, navTab, showHotUpdateModal, uploading]);
 
   useEffect(() => {
     activeProjectIdRef.current = activeProject?.id || null;
-  }, [activeProject?.id]);
-
-  useEffect(() => {
-    if (!activeProject) return;
-    setSettingsName(activeProject.name);
-    setSettingsSlug(activeProject.slug);
-    setSettingsWatermark(activeProject.watermarkText);
   }, [activeProject?.id]);
 
   // Poll inbox so visitor pins from shared links are pushed automatically to the owner
@@ -1352,23 +1425,19 @@ export function App() {
       targetPagePath?: string;
       targetRequirementId?: string | null;
       targetMode?: 'panorama' | 'live';
-      targetTab?: 'deploy' | 'canvas' | 'reviews' | 'prd';
-      openVersions?: boolean;
+      targetTab?: NavTab;
+      targetSubTab?: ProjectSubTab;
     }
   ) {
     const reqSeq = ++switchSeqRef.current;
-    if (!options?.openVersions && mcpGuideOpenRef.current) {
+    if (mcpGuideOpenRef.current) {
       closeMcpGuide();
     }
     const navSeq = guideNavSeqRef.current;
 
     const applyPostSwitchNavigation = (project: ProjectDetail) => {
-      if (options?.openVersions) {
-        setShowProjectTree(false);
-        setProjectTreePinned(false);
-        setShowUserPopover(false);
-        setShowProjectPopover(true);
-        return;
+      if (options?.targetSubTab) {
+        setProjectSubTab(options.targetSubTab);
       }
 
       if (options?.targetPagePath) {
@@ -1404,7 +1473,7 @@ export function App() {
 
     if (activeProject && projectId === activeProject.id) {
       setShowProjectPopover(false);
-      setShowNewDeployDropzone(false);
+      recordProjectOpened(projectId);
       applyPostSwitchNavigation(activeProject);
       return;
     }
@@ -1419,7 +1488,9 @@ export function App() {
       if (switchSeqRef.current !== reqSeq) return;
       const guideNavUnchanged = guideNavSeqRef.current === navSeq;
       iframeConfirmedRouteRef.current = null;
+      setPreviewVersion(null);
       applyProjectUpdate(detail.project);
+      recordProjectOpened(detail.project.id);
       if (!options?.targetPagePath || !guideNavUnchanged) {
         resetLiveRoute(detail.project.entryFile);
       }
@@ -1427,7 +1498,6 @@ export function App() {
         setSelectedRequirementId(null);
         setFocusRequest(null);
       }
-      setShowNewDeployDropzone(false);
       setShowProjectPopover(false);
       setReviewsPage('all');
       setReviewsStatus('all');
@@ -1446,19 +1516,27 @@ export function App() {
     }
   }
 
-  async function refreshProjectList(selectedProject?: ProjectDetail | null) {
+  async function refreshProjectList() {
+    const authSeq = authReqSeqRef.current;
     try {
       const list = await api.listProjects();
+      if (authReqSeqRef.current !== authSeq) return;
       setProjects(list.projects);
       setQuota(list.quota);
       unreadTotalRef.current = list.projects.reduce((s, p) => s + (p.unreadPins || 0), 0);
-      if (selectedProject) {
-        applyProjectUpdate(selectedProject);
-        setShowNewDeployDropzone(false);
-      } else if (list.projects.length > 0 && !activeProject) {
+      if (list.projects.length > 0 && !activeProjectRef.current) {
+        const selSeq = switchSeqRef.current;
         const first = await api.getProject(list.projects[0].id);
+        if (
+          authReqSeqRef.current !== authSeq ||
+          switchSeqRef.current !== selSeq ||
+          activeProjectRef.current
+        ) {
+          return;
+        }
         applyProjectUpdate(first.project);
         resetLiveRoute(first.project.entryFile);
+        recordProjectOpened(first.project.id);
       }
     } catch {
       // Ignore
@@ -1487,13 +1565,20 @@ export function App() {
 
     if (claimedProject) {
       if (mcpGuideOpenRef.current) closeMcpGuide();
+      switchSeqRef.current += 1;
+      setPreviewVersion(null);
       applyProjectUpdate(claimedProject);
       resetLiveRoute(claimedProject.entryFile);
+      recordProjectOpened(claimedProject.id);
       setSelectedRequirementId(null);
       setFocusRequest(null);
-      setShowNewDeployDropzone(false);
-      setNavTab('canvas');
-      setCanvasMode('panorama');
+      setDeployFile(null);
+      setDeployProjectName('');
+      setDeployCommitTitle('');
+      setDeployChangelog('');
+      setDeployReceipt(claimedProject);
+      setDeployReceiptMcpOpen(false);
+      setNavTab('deploy');
       showToast(
         lang === 'zh'
           ? '欢迎进入灵果，已自动解析页面关联并生成外链'
@@ -1501,39 +1586,101 @@ export function App() {
       );
     } else if (claimError) {
       showToast(claimError);
+    } else if (!shouldOpenMcpModal) {
+      setNavTab('projects');
     }
     if (shouldOpenMcpModal && !claimedProject && mcpGuideOpenRef.current) {
       openMcpModal();
     }
-    await refreshProjectList(claimedProject);
+    await refreshProjectList();
   }
 
-  async function handleFileSelected(file: File, targetProjectId?: string) {
+  function handlePickDeployFile(file: File) {
+    setDeployFile(file);
+    setDeployReceipt(null);
+    if (!deployProjectName.trim()) {
+      setDeployProjectName(stripFileExt(file.name));
+    }
+  }
+
+  async function handleDeploySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!deployFile || uploading) return;
     setUploading(true);
     try {
-      const res = await api.uploadPackage(file, targetProjectId);
+      const customName = deployProjectName.trim();
+      const commitTitle = deployCommitTitle.trim() || t.commitTitlePlaceholderInitial;
+      const changelog = deployChangelog.trim();
+      const res = await api.uploadPackage(deployFile, undefined, {
+        ...(customName ? { name: customName } : {}),
+        commitTitle,
+        ...(changelog ? { changelog } : {})
+      });
       if (res.requiresAuth && res.stagingToken && res.summary) {
         setPendingStaging({ token: res.stagingToken, summary: res.summary });
         openAuthView('login');
       } else if (res.project) {
+        const finalProject = res.project;
         if (mcpGuideOpenRef.current) closeMcpGuide();
-        invalidateTreeCache(res.project.id);
-        applyProjectUpdate(res.project);
-        resetLiveRoute(res.project.entryFile);
+        switchSeqRef.current += 1;
+        invalidateTreeCache(finalProject.id);
+        setPreviewVersion(null);
+        applyProjectUpdate(finalProject);
+        resetLiveRoute(finalProject.entryFile);
+        recordProjectOpened(finalProject.id);
         setSelectedRequirementId(null);
         setFocusRequest(null);
-        setShowNewDeployDropzone(false);
-        setNavTab('canvas');
-        setCanvasMode('panorama');
-        await refreshProjectList(res.project);
+        setDeployFile(null);
+        setDeployProjectName('');
+        setDeployCommitTitle('');
+        setDeployChangelog('');
+        setDeployReceipt(finalProject);
+        setDeployReceiptMcpOpen(false);
+        setNavTab('deploy');
+        await refreshProjectList();
         showToast(
-          targetProjectId
-            ? lang === 'zh'
-              ? `已热更新至 v${res.project.currentVersion}（外链地址不变）`
-              : `Hot-updated to v${res.project.currentVersion} (same URL)`
-            : lang === 'zh'
-              ? '原型部署完成，画布已自动梳理页面关联'
-              : 'Prototype deployed — pages & transitions mapped'
+          lang === 'zh'
+            ? '新项目已上线，页面关联与外链已就绪'
+            : 'Project live — pages mapped & share link ready'
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Upload failed');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleHotUpdateSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeProject || !hotUpdateFile || uploading) return;
+    const targetProjectId = activeProject.id;
+    setUploading(true);
+    try {
+      const commitTitle = hotUpdateCommitTitle.trim();
+      const changelog = hotUpdateChangelog.trim();
+      const res = await api.uploadPackage(hotUpdateFile, targetProjectId, {
+        ...(commitTitle ? { commitTitle } : {}),
+        ...(changelog ? { changelog } : {})
+      });
+      if (res.project) {
+        invalidateTreeCache(res.project.id);
+        if (activeProjectRef.current?.id === targetProjectId) {
+          setPreviewVersion(null);
+          applyProjectUpdate(res.project, targetProjectId);
+          resetLiveRoute(res.project.entryFile);
+          setSelectedRequirementId(null);
+          setFocusRequest(null);
+        }
+        setShowHotUpdateModal(false);
+        setHotUpdateFile(null);
+        setHotUpdateCommitTitle('');
+        setHotUpdateChangelog('');
+        await refreshProjectList();
+        showToast(
+          lang === 'zh'
+            ? `已热更新至 v${res.project.currentVersion}（外链地址不变）`
+            : `Hot-updated to v${res.project.currentVersion} (same URL)`
         );
       }
     } catch (err: any) {
@@ -1552,15 +1699,19 @@ export function App() {
         openAuthView('login');
       } else if (res.project) {
         if (mcpGuideOpenRef.current) closeMcpGuide();
+        switchSeqRef.current += 1;
         invalidateTreeCache(res.project.id);
+        setPreviewVersion(null);
         applyProjectUpdate(res.project);
         resetLiveRoute(res.project.entryFile);
+        recordProjectOpened(res.project.id);
         setSelectedRequirementId(null);
         setFocusRequest(null);
-        setShowNewDeployDropzone(false);
-        setNavTab('canvas');
-        setCanvasMode('panorama');
-        await refreshProjectList(res.project);
+        setDeployFile(null);
+        setDeployReceipt(res.project);
+        setDeployReceiptMcpOpen(false);
+        setNavTab('deploy');
+        await refreshProjectList();
         showToast(
           lang === 'zh' ? '示例 CRM 原型已解析上线' : 'Sample CRM prototype deployed'
         );
@@ -1570,6 +1721,58 @@ export function App() {
     } finally {
       setUploading(false);
     }
+  }
+
+  function handlePreviewHistoricalVersion(versionNum: number, pagePath?: string) {
+    if (!activeProject) return;
+    const isHead = versionNum === activeProject.currentVersion;
+    setPreviewVersion(isHead ? null : versionNum);
+    setPinMode(false);
+    if (!isHead) {
+      setPageNotesOpen(false);
+    }
+    const targetVer = activeProject.versions.find(v => v.versionNum === versionNum);
+    const nextPath = pagePath || targetVer?.entryFile || activeProject.entryFile || 'index.html';
+    setNavTab('canvas');
+    setCanvasMode('live');
+    iframeConfirmedRouteRef.current = null;
+    setIframeTargetRoute(nextPath);
+    setVisiblePagePath(nextPath);
+    setLocatePinId(null);
+    setIframeNavSeq(seq => seq + 1);
+  }
+
+  function handleReturnToHead() {
+    if (!activeProject) return;
+    setPreviewVersion(null);
+    setPinMode(false);
+    const nextPath = activeProject.entryFile || 'index.html';
+    iframeConfirmedRouteRef.current = null;
+    setIframeTargetRoute(nextPath);
+    setVisiblePagePath(nextPath);
+    setLocatePinId(null);
+    setIframeNavSeq(seq => seq + 1);
+  }
+
+  function handleVersionMetaUpdated(projectId: string, versionNum: number, updated: VersionItem) {
+    setActiveProject(prev => {
+      if (!prev || prev.id !== projectId) return prev;
+      const nextVersions = prev.versions.map(v =>
+        v.versionNum === versionNum ? { ...v, ...updated } : v
+      );
+      return { ...prev, versions: nextVersions };
+    });
+    setProjects(prev =>
+      prev.map(p =>
+        p.id === projectId && p.currentVersion === versionNum
+          ? {
+              ...p,
+              latestCommitTitle: updated.commitTitle ?? p.latestCommitTitle,
+              latestSourceChannel: updated.sourceChannel ?? p.latestSourceChannel
+            }
+          : p
+      )
+    );
   }
 
   function openAuthView(tab: 'login' | 'register' = 'login') {
@@ -1769,19 +1972,26 @@ export function App() {
         await api.deleteProject(project.id);
         invalidateTreeCache(project.id);
         setConfirmDialog(null);
-        setShowSettingsModal(false);
         setActiveProject(null);
+        setPreviewVersion(null);
+        setHistoricalPanorama(null);
         setSelectedRequirementId(null);
         setFocusRequest(null);
-        setShowNewDeployDropzone(true);
-        setNavTab('deploy');
+        setDeployReceipt(prev => (prev?.id === project.id ? null : prev));
+        setNavTab('projects');
+        const authSeq = authReqSeqRef.current;
         const list = await api.listProjects();
+        if (authReqSeqRef.current !== authSeq) return;
         setProjects(list.projects);
         setQuota(list.quota);
         if (list.projects[0]) {
+          const selSeq = switchSeqRef.current;
           const next = await api.getProject(list.projects[0].id);
-          applyProjectUpdate(next.project);
-          resetLiveRoute(next.project.entryFile);
+          if (authReqSeqRef.current === authSeq && switchSeqRef.current === selSeq) {
+            applyProjectUpdate(next.project);
+            resetLiveRoute(next.project.entryFile);
+            recordProjectOpened(next.project.id);
+          }
         }
         showToast(lang === 'zh' ? '项目已删除' : 'Project deleted');
       } else if (confirmDialog.kind === 'delete-rule' && confirmDialog.ruleId) {
@@ -1806,18 +2016,24 @@ export function App() {
       } else if (confirmDialog.kind === 'rollback' && confirmDialog.version) {
         const targetProjectId = project.id;
         const version = confirmDialog.version;
-        const res = await api.rollbackProject(targetProjectId, version);
+        const res = await api.rollback(targetProjectId, version);
         invalidateTreeCache(targetProjectId);
         if (activeProjectRef.current?.id === targetProjectId) {
+          setPreviewVersion(null);
           applyProjectUpdate(res.project, targetProjectId);
           resetLiveRoute(res.project.entryFile);
           setSelectedRequirementId(null);
           setFocusRequest(null);
         }
-        await refreshProjectList(res.project);
+        await refreshProjectList();
         setConfirmDialog(null);
         setShowProjectPopover(false);
-        showToast(lang === 'zh' ? `已回滚至 v${version} 版本` : `Rolled back to v${version}`);
+        const newVer = res.newVersion || res.project.currentVersion;
+        showToast(
+          lang === 'zh'
+            ? `已回滚至 v${version}，生成新版本 v${newVer}`
+            : `Rolled back to v${version} as v${newVer}`
+        );
       }
     } catch (err: any) {
       showToast(err?.message || 'Action failed');
@@ -2054,30 +2270,23 @@ export function App() {
     }
   }
 
-  function openSettingsModal() {
-    if (!activeProject) return;
-    closePopovers();
-    setSettingsName(activeProject.name);
-    setSettingsSlug(activeProject.slug);
-    setSettingsWatermark(activeProject.watermarkText);
-    setShowSettingsModal(true);
-  }
-
-  async function saveProjectSettings(e: React.FormEvent) {
-    e.preventDefault();
+  async function saveBasicSettingsValues(values: {
+    name: string;
+    slug: string;
+    watermarkText: string;
+  }) {
     if (!activeProject) return;
     const targetProjectId = activeProject.id;
     const patch: Parameters<typeof api.updateSettings>[1] = {};
-    const nextName = settingsName.trim();
-    const nextSlug = settingsSlug.trim().toLowerCase();
-    const nextWatermark = settingsWatermark.trim();
+    const nextName = values.name.trim();
+    const nextSlug = values.slug.trim().toLowerCase();
+    const nextWatermark = values.watermarkText.trim();
     if (nextName && nextName !== activeProject.name) patch.name = nextName;
     if (nextSlug && nextSlug !== activeProject.slug) patch.slug = nextSlug;
     if (nextWatermark && nextWatermark !== activeProject.watermarkText) {
       patch.watermarkText = nextWatermark;
     }
     if (Object.keys(patch).length === 0) {
-      setShowSettingsModal(false);
       return;
     }
     const seq = ++settingsPatchSeqRef.current;
@@ -2092,7 +2301,6 @@ export function App() {
       if (activeProjectIdRef.current === targetProjectId && seq === settingsPatchSeqRef.current) {
         applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
-      setShowSettingsModal(false);
       showToast(t.settingsSaved);
     } catch (err: any) {
       showToast(err?.message || 'Update failed');
@@ -2241,6 +2449,87 @@ export function App() {
     return groups;
   }, [activeRequirements, pageOptions, lang]);
 
+  const historicalMatch = useMemo(() => {
+    if (
+      !activeProject ||
+      previewVersion === null ||
+      previewVersion === activeProject.currentVersion
+    ) {
+      return null;
+    }
+    const expectedKey = `${activeProject.id}:v${previewVersion}`;
+    return historicalPanorama?.key === expectedKey ? historicalPanorama : null;
+  }, [activeProject, previewVersion, historicalPanorama]);
+
+  const livePageOptions = useMemo(() => {
+    if (!activeProject) return [] as Array<{ path: string; title: string }>;
+    const isHist = previewVersion !== null && previewVersion !== activeProject.currentVersion;
+    if (!isHist) return pageOptions;
+    if (!historicalMatch) return [] as Array<{ path: string; title: string }>;
+    const seen = new Set<string>();
+    const options: Array<{ path: string; title: string }> = [];
+    for (const node of historicalMatch.panorama.nodes) {
+      if (node.kind === 'ai_edge' || node.id.startsWith('__')) continue;
+      if (seen.has(node.path)) continue;
+      seen.add(node.path);
+      options.push({ path: node.path, title: node.title || node.path });
+    }
+    return options;
+  }, [activeProject, previewVersion, pageOptions, historicalMatch]);
+
+  const liveRequirements = useMemo<PanoramaRequirement[]>(() => {
+    if (!activeProject) return [];
+    const isHist = previewVersion !== null && previewVersion !== activeProject.currentVersion;
+    if (!isHist) return activeRequirements;
+    if (!historicalMatch) return [];
+    return resolvePanoramaRequirements(
+      historicalMatch.panorama.nodes,
+      historicalMatch.panorama.edges,
+      historicalMatch.entryFile,
+      historicalMatch.panorama.requirements,
+      activeProject.name
+    );
+  }, [activeProject, previewVersion, activeRequirements, historicalMatch]);
+
+  const liveGroupedPageOptions = useMemo(() => {
+    if (liveRequirements.length <= 1) return null;
+    const titleByPath = new Map(livePageOptions.map(p => [p.path, p.title]));
+    const used = new Set<string>();
+    const groups: Array<{
+      id: string;
+      label: string;
+      pages: Array<{ path: string; title: string }>;
+    }> = [];
+
+    for (const req of liveRequirements) {
+      const pages: Array<{ path: string; title: string }> = [];
+      const rawPaths =
+        req.pagePaths.length > 0 ? req.pagePaths : req.pages.map(page => page.path);
+      for (const path of rawPaths) {
+        if (!path || used.has(path)) continue;
+        used.add(path);
+        const reqPageTitle = req.pages.find(p => p.path === path)?.title;
+        pages.push({
+          path,
+          title: titleByPath.get(path) || reqPageTitle || path
+        });
+      }
+      if (pages.length > 0) {
+        groups.push({ id: req.id, label: req.name, pages });
+      }
+    }
+
+    const leftovers = livePageOptions.filter(p => !used.has(p.path));
+    if (leftovers.length > 0) {
+      groups.push({
+        id: '__other__',
+        label: lang === 'zh' ? '其他页面' : 'Other pages',
+        pages: leftovers
+      });
+    }
+    return groups;
+  }, [liveRequirements, livePageOptions, lang]);
+
   const canvasMetrics = useMemo(() => {
     if (!activeProject) return { reqCount: 0, pageCount: 0, edgeCount: 0 };
     const realNodeIds = new Set(
@@ -2298,7 +2587,9 @@ export function App() {
     ? activeProject.pins.filter(pin => pin.status === 'open').length
     : 0;
   const pageTitle =
-    pageOptions.find(page => page.path === visiblePagePath)?.title || visiblePagePath;
+    livePageOptions.find(page => page.path === visiblePagePath)?.title ||
+    pageOptions.find(page => page.path === visiblePagePath)?.title ||
+    visiblePagePath;
 
   // Always clear stale PRD drafts when activeProject changes (switch, delete, logout, upload)
   useEffect(() => {
@@ -2675,8 +2966,62 @@ export function App() {
   const isDeployCentered = !mcpGuideOpen && navTab === 'deploy';
   const isPanoramaView =
     !mcpGuideOpen && navTab === 'canvas' && canvasMode === 'panorama' && Boolean(activeProject);
+  const isCanvasLiveView =
+    !mcpGuideOpen && navTab === 'canvas' && canvasMode === 'live' && Boolean(activeProject);
   const isWorkspaceTab =
-    !mcpGuideOpen && (navTab === 'reviews' || navTab === 'prd') && Boolean(activeProject);
+    !mcpGuideOpen &&
+    (navTab === 'projects' ||
+      navTab === 'reviews' ||
+      navTab === 'prd' ||
+      isCanvasLiveView);
+
+  const effectiveLiveVersion =
+    activeProject && previewVersion !== null && previewVersion !== activeProject.currentVersion
+      ? previewVersion
+      : activeProject?.currentVersion ?? 1;
+  const isPreviewingHistorical = Boolean(
+    activeProject && previewVersion !== null && previewVersion !== activeProject.currentVersion
+  );
+  const activeCanvasRailTab: CanvasRailTab =
+    canvasMode === 'panorama' ? railTabPanorama : railTabLive;
+  const maxVersionNum = activeProject
+    ? activeProject.versions.reduce(
+        (max, v) => Math.max(max, v.versionNum),
+        activeProject.currentVersion
+      )
+    : 0;
+  const nextVersionNum = maxVersionNum + 1;
+
+  const renderNoProjectState = () => (
+    <div className="lg-empty-tab-shell">
+      <div className="lg-empty-tab-card">
+        <div className="lg-pj-empty-icon">
+          <Icon name="folderKanban" size={24} />
+        </div>
+        <h2>{t.noProjectTitle}</h2>
+        <p>{t.noProjectDesc}</p>
+        <div className="lg-pj-empty-actions">
+          <button
+            type="button"
+            className="lg-btn-primary"
+            onClick={() => setNavTab('projects')}
+          >
+            {t.goProjectsBtn}
+          </button>
+          <button
+            type="button"
+            className="lg-btn-ghost"
+            onClick={() => {
+              setDeployReceipt(null);
+              setNavTab('deploy');
+            }}
+          >
+            {t.goDeployBtn}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div
@@ -2686,9 +3031,6 @@ export function App() {
       onClick={() => {
         setShowUserPopover(false);
         setShowProjectPopover(false);
-        if (!projectTreePinned) {
-          setShowProjectTree(false);
-        }
       }}
     >
       <div className="lg-aurora" />
@@ -2703,7 +3045,7 @@ export function App() {
         style={{ display: 'none' }}
         onChange={e => {
           const f = e.target.files?.[0];
-          if (f) handleFileSelected(f);
+          if (f) handlePickDeployFile(f);
           e.target.value = '';
         }}
       />
@@ -2714,12 +3056,12 @@ export function App() {
         style={{ display: 'none' }}
         onChange={e => {
           const f = e.target.files?.[0];
-          if (f && activeProject) handleFileSelected(f, activeProject.id);
+          if (f) setHotUpdateFile(f);
           e.target.value = '';
         }}
       />
 
-      {/* Top Floating Chrome — Classic v1 Centered Unified Capsule */}
+      {/* Top Floating Chrome — 5-Tab Unified Capsule + Sleek Breadcrumb Switcher */}
       <header className={`lg-top-row ${mcpGuideOpen ? 'is-mcp-guide' : ''}`}>
         <div className="lg-top-left">
           {mcpGuideOpen && (
@@ -2743,149 +3085,75 @@ export function App() {
             >
               <button
                 type="button"
-                className={`lg-pill-btn lg-tree-trigger ${showProjectTree ? 'is-open' : ''}`}
-                aria-haspopup="tree"
-                aria-expanded={showProjectTree}
-                aria-label={t.projectTreeOpenBtnAria}
+                className={`lg-pill-btn lg-crumb-trigger ${showProjectPopover ? 'is-open' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={showProjectPopover}
+                aria-label={t.projectSwitcher}
                 onClick={() => {
                   setShowUserPopover(false);
-                  setShowProjectPopover(false);
-                  setShowProjectTree(prev => {
-                    const next = !prev;
-                    if (!next) setProjectTreePinned(false);
-                    return next;
-                  });
+                  setShowProjectPopover(v => !v);
                 }}
               >
-                <ProjectTreeTriggerIcon />
-                {activeProject && <span className="lg-dot-live" />}
+                <Icon name="folder" size={14} />
                 <span className="lg-switch-name">
-                  {activeProject?.name || projects[0]?.name || t.projectTreeTitle}
+                  {activeProject?.name || projects[0]?.name || t.navProjects}
                 </span>
-                {activeRequirements.length > 1 && (
-                  <span className="lg-req-count-pill">
-                    {activeRequirements.length} {t.projectTreeReqSuffix}
-                  </span>
-                )}
                 {activeProject && (
-                  <span className="lg-ver-pill">v{activeProject.currentVersion}</span>
+                  <>
+                    <span className="lg-crumb-dot" aria-hidden="true">·</span>
+                    <span className="lg-crumb-ver">v{activeProject.currentVersion}</span>
+                  </>
                 )}
                 <Icon
                   name="chevronDown"
                   size={12}
-                  className={showProjectTree ? 'lg-chevron-flipped' : undefined}
+                  className={showProjectPopover ? 'lg-chevron-flipped' : undefined}
                 />
               </button>
 
-              <ProjectTree
-                open={showProjectTree}
-                pinned={projectTreePinned}
-                projects={projects}
-                activeProject={activeProject}
-                activeRequirements={activeRequirements}
-                visiblePagePath={visiblePagePath}
-                selectedRequirementId={selectedRequirementId}
-                canvasMode={canvasMode}
-                navTab={navTab}
-                lang={lang}
-                uploading={uploading}
-                treeCache={treeCache}
-                loadingTreeIds={loadingTreeIds}
-                treeErrors={treeErrors}
-                onClose={() => {
-                  setShowProjectTree(false);
-                  setProjectTreePinned(false);
-                }}
-                onTogglePin={() => setProjectTreePinned(v => !v)}
-                onRequestLoadTree={(projectId, force) => {
-                  loadProjectTree(projectId, force);
-                }}
-                onSelectProject={projectId => {
-                  switchProject(projectId);
-                }}
-                onSelectProjectPanorama={projectId => {
-                  switchProject(projectId, { targetTab: 'canvas', targetMode: 'panorama' });
-                }}
-                onSelectRequirement={(projectId, requirementId) => {
-                  switchProject(projectId, {
-                    targetTab: 'canvas',
-                    targetMode: 'panorama',
-                    targetRequirementId: requirementId
-                  });
-                }}
-                onOpenRequirementEntry={(projectId, entryPath) => {
-                  switchProject(projectId, { targetPagePath: entryPath });
-                }}
-                onSelectPage={(projectId, pagePath) => {
-                  switchProject(projectId, { targetPagePath: pagePath });
-                }}
-                onOpenVersions={projectId => {
-                  switchProject(projectId, { openVersions: true });
-                }}
-                onUploadNewProject={() => {
-                  if (mcpGuideOpen) closeMcpGuide();
-                  setShowProjectPopover(false);
-                  setShowNewDeployDropzone(true);
-                  setNavTab('deploy');
-                }}
-                onUploadNewVersion={() => {
-                  hotUpdateInputRef.current?.click();
-                }}
-              />
-
-              {showProjectPopover && activeProject && (
-                <div className="lg-popover left lg-project-popover" role="menu">
-                  <div className="lg-pop-head-row">
-                    <div className="lg-pop-section-label" style={{ marginBottom: 0 }}>
-                      {t.versionHistory} · {activeProject.name}
-                    </div>
+              {showProjectPopover && (
+                <div className="lg-popover left lg-crumb-popover" role="menu">
+                  <div className="lg-crumb-pop-head">{t.recentProjectsLabel}</div>
+                  <div className="lg-crumb-pop-list">
+                    {projects.slice(0, 5).map(p => {
+                      const isCurrent = activeProject?.id === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          role="menuitem"
+                          className={`lg-crumb-pop-item ${isCurrent ? 'is-current' : ''}`}
+                          onClick={() => {
+                            setShowProjectPopover(false);
+                            void switchProject(p.id);
+                          }}
+                        >
+                          <Icon name="folder" size={14} className="lg-crumb-pop-icon" />
+                          <span className="lg-crumb-pop-name" title={p.name}>
+                            {p.name}
+                          </span>
+                          <span className="lg-crumb-pop-ver">v{p.currentVersion}</span>
+                          {p.unreadPins > 0 && (
+                            <span className="lg-pill-badge">{p.unreadPins}</span>
+                          )}
+                          {isCurrent && <Icon name="check" size={13} className="lg-crumb-pop-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="lg-crumb-pop-foot">
                     <button
                       type="button"
-                      className="lg-icon-btn lg-pop-close-btn"
-                      aria-label={t.closeBtn}
-                      onClick={() => setShowProjectPopover(false)}
+                      className="lg-crumb-pop-all"
+                      onClick={() => {
+                        setShowProjectPopover(false);
+                        if (mcpGuideOpen) closeMcpGuide();
+                        setNavTab('projects');
+                      }}
                     >
-                      <Icon name="close" size={13} />
+                      <span>{t.viewAllProjects}</span>
+                      <Icon name="arrowRight" size={13} />
                     </button>
-                  </div>
-                  <div className="lg-stat-grid">
-                    <div className="lg-stat-box">
-                      <span>{t.totalViews}</span>
-                      <strong>{activeProject.analytics.totalViews}</strong>
-                    </div>
-                    <div className="lg-stat-box">
-                      <span>{t.avgStay}</span>
-                      <strong>{activeProject.analytics.avgDurationSec}s</strong>
-                    </div>
-                    <div className="lg-stat-box">
-                      <span>{t.mobileRatio}</span>
-                      <strong>{activeProject.analytics.mobileRatio}%</strong>
-                    </div>
-                  </div>
-
-                  <div className="lg-ver-scroll">
-                    {activeProject.versions.map(v => (
-                      <div className="lg-ver-row" key={v.versionNum}>
-                        <div className="lg-ver-row-main">
-                          <strong>v{v.versionNum}</strong>
-                          <span title={v.originalFilename}>{v.originalFilename}</span>
-                        </div>
-                        {v.versionNum === activeProject.currentVersion ? (
-                          <span className="lg-ver-pill">{t.currentBadge}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="lg-btn-ghost lg-btn-xs"
-                            onClick={() => {
-                              closePopovers();
-                              setConfirmDialog({ kind: 'rollback', version: v.versionNum });
-                            }}
-                          >
-                            {t.rollbackBtn}
-                          </button>
-                        )}
-                      </div>
-                    ))}
                   </div>
                 </div>
               )}
@@ -2893,31 +3161,31 @@ export function App() {
           )}
         </div>
 
-        {/* Center Brand + Segmented Navigation Capsule (Original v1 Layout) */}
+        {/* Center Brand + 5-Tab Segmented Navigation Capsule */}
         <nav className="lg-capsule" aria-label={t.navAriaLabel}>
           <button
             type="button"
             className="lg-brand"
             onClick={() => {
               if (mcpGuideOpen) closeMcpGuide();
-              setNavTab('deploy');
-              setShowNewDeployDropzone(false);
+              setNavTab(user ? 'projects' : 'deploy');
             }}
             aria-label={t.brandFull}
           >
             <LingoGem size={19} />
             <span className="lg-brand-text">{t.brand}</span>
           </button>
-          {(['deploy', 'canvas', 'reviews', 'prd'] as const).map(tab => {
+          {(['projects', 'deploy', 'canvas', 'reviews', 'prd'] as const).map(tab => {
             const label =
-              tab === 'deploy'
-                ? t.navDeploy
-                : tab === 'canvas'
-                  ? t.navCanvas
-                  : tab === 'reviews'
-                    ? t.navReviews
-                    : t.navPrd;
-            const needsProject = tab !== 'deploy';
+              tab === 'projects'
+                ? t.navProjects
+                : tab === 'deploy'
+                  ? t.navDeploy
+                  : tab === 'canvas'
+                    ? t.navCanvas
+                    : tab === 'reviews'
+                      ? t.navReviews
+                      : t.navPrd;
             return (
               <button
                 key={tab}
@@ -2925,13 +3193,8 @@ export function App() {
                 className={`lg-seg-btn ${!mcpGuideOpen && navTab === tab ? 'active' : ''}`}
                 aria-current={!mcpGuideOpen && navTab === tab ? 'page' : undefined}
                 onClick={() => {
-                  if (needsProject && !activeProject) {
-                    showToast(
-                      lang === 'zh' ? '请先上传或体验示例原型包' : 'Upload a prototype first'
-                    );
-                    return;
-                  }
                   if (mcpGuideOpen) closeMcpGuide();
+                  closePopovers();
                   setNavTab(tab);
                 }}
               >
@@ -2988,9 +3251,6 @@ export function App() {
                 aria-expanded={showUserPopover}
                 onClick={() => {
                   setShowProjectPopover(false);
-                  if (!projectTreePinned || window.innerWidth <= 640) {
-                    setShowProjectTree(false);
-                  }
                   setShowUserPopover(v => !v);
                 }}
               >
@@ -3106,7 +3366,9 @@ export function App() {
             ? 'canvas-panorama'
             : ''
         } ${
-          !mcpGuideOpen && (navTab === 'reviews' || navTab === 'prd') && activeProject
+          !mcpGuideOpen &&
+          (navTab === 'projects' ||
+            ((navTab === 'reviews' || navTab === 'prd') && Boolean(activeProject)))
             ? 'workspace-island'
             : ''
         }`}
@@ -3131,719 +3393,824 @@ export function App() {
           />
         ) : (
           <>
-        {/* ==================== 1. DEPLOY VIEW (Classic Minimalist Single Card) ==================== */}
+        {/* ==================== 1. PROJECTS MASTER-DETAIL HUB ==================== */}
+        {navTab === 'projects' && (
+          <ProjectsWorkspace
+            projects={projects}
+            activeProject={activeProject}
+            activeRequirements={activeRequirements}
+            lastOpenedMap={lastOpenedMap}
+            subTab={projectSubTab}
+            previewVersion={previewVersion}
+            copied={copied}
+            uploading={uploading}
+            settingsBusy={settingsBusy}
+            settingsSaving={settingsSaving}
+            lang={lang}
+            sourcePullManageBtnRef={sourcePullManageBtnRef}
+            onChangeSubTab={setProjectSubTab}
+            onSelectProject={projectId => void switchProject(projectId)}
+            onCreateNewProject={() => {
+              setDeployReceipt(null);
+              setNavTab('deploy');
+            }}
+            onTrySample={() => void handleTrySample()}
+            onOpenCanvas={requirementId => {
+              if (!activeProject) return;
+              if (requirementId) {
+                void switchProject(activeProject.id, {
+                  targetTab: 'canvas',
+                  targetMode: 'panorama',
+                  targetRequirementId: requirementId
+                });
+              } else {
+                setNavTab('canvas');
+                setCanvasMode('panorama');
+              }
+            }}
+            onOpenReviews={() => {
+              if (!activeProject) return;
+              setReviewsPage('all');
+              setReviewsStatus('open');
+              setReviewsUnreadOnly(false);
+              setNavTab('reviews');
+            }}
+            onOpenPrd={() => setNavTab('prd')}
+            onOpenHotUpdate={openHotUpdateModal}
+            onOpenQr={() => {
+              closePopovers();
+              setShowQrModal(true);
+            }}
+            onOpenSourcePull={trigger => openSourcePullModal(trigger)}
+            onCopyShareUrl={handleCopyShareUrl}
+            onCopyLinkWithPasscode={handleCopyLinkWithPasscode}
+            onPatchSettings={patch => void handlePatchSettings(patch)}
+            onSaveBasicSettings={saveBasicSettingsValues}
+            onRequestDeleteProject={() => {
+              closePopovers();
+              setConfirmInput('');
+              setConfirmDialog({ kind: 'delete-project' });
+            }}
+            onPreviewVersion={handlePreviewHistoricalVersion}
+            onReturnToHead={handleReturnToHead}
+            onRequestRollback={ver => {
+              closePopovers();
+              setConfirmDialog({ kind: 'rollback', version: ver });
+            }}
+            onVersionMetaUpdated={handleVersionMetaUpdated}
+            onToast={showToast}
+          />
+        )}
+
+        {/* ==================== 2. PURE NEW-PROJECT DEPLOY VIEW ==================== */}
         {navTab === 'deploy' && (
-          <div className="lg-deploy-wrap">
-            {!activeProject || showNewDeployDropzone ? (
+          <div className="lg-deploy-wrap lg-deploy-pure">
+            {deployReceipt ? (
+              (() => {
+                const latestVer =
+                  deployReceipt.versions.find(v => v.versionNum === deployReceipt.currentVersion) ||
+                  deployReceipt.versions[0];
+                const receiptPages = new Set(
+                  deployReceipt.panorama.nodes
+                    .filter(n => n.kind !== 'ai_edge' && !n.id.startsWith('__'))
+                    .map(n => n.path)
+                ).size;
+                const mcpSnippet =
+                  lang === 'zh'
+                    ? `请使用灵果 MCP 工具 lingo_push_prototype 热更新项目 ${deployReceipt.name}（projectId: ${deployReceipt.id}），保持永久链接 ${deployReceipt.shareUrl} 不变，并在 commitTitle 与 changelog 中简要说明本次改动。`
+                    : `Use Lingo MCP tool lingo_push_prototype to hot-update project "${deployReceipt.name}" (projectId: ${deployReceipt.id}), keeping ${deployReceipt.shareUrl} unchanged, with a concise commitTitle and changelog.`;
+                return (
+                  <div className="lg-card lg-receipt-card">
+                    <div className="lg-receipt-head">
+                      <span className="lg-receipt-badge">
+                        <Icon name="check" size={14} />
+                        <span>{t.receiptSuccessBadge}</span>
+                      </span>
+                      <div className="lg-receipt-meta-badges">
+                        <span className="lg-pj-head-pill">v{deployReceipt.currentVersion}</span>
+                        {latestVer?.shortSha && (
+                          <code className="lg-pj-sha-pill">{latestVer.shortSha}</code>
+                        )}
+                      </div>
+                    </div>
+
+                    <h2 className="lg-receipt-title">{deployReceipt.name}</h2>
+
+                    <div className="lg-receipt-stats">
+                      <span>
+                        {receiptPages} {t.flowPages}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        {latestVer?.fileCount ?? 0} {t.gitFilesUnit}
+                      </span>
+                      {latestVer && (
+                        <>
+                          <span>·</span>
+                          <span>{formatFileSize(latestVer.sizeBytes)}</span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="lg-url-bar">
+                      <span className="lg-url-text" title={deployReceipt.shareUrl}>
+                        {deployReceipt.shareUrl}
+                      </span>
+                      <div className="lg-url-actions">
+                        <button
+                          type="button"
+                          className="lg-btn-primary"
+                          onClick={async () => {
+                            await copyTextToClipboard(deployReceipt.shareUrl);
+                            setCopied(true);
+                            showToast(t.copied);
+                            setTimeout(() => setCopied(false), 1800);
+                          }}
+                        >
+                          <span className="lg-with-icon">
+                            <Icon name={copied ? 'check' : 'copy'} size={13} />
+                            {copied ? t.copied : t.copyLink}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="lg-receipt-actions">
+                      <button
+                        type="button"
+                        className="lg-pj-btn-primary"
+                        onClick={() => {
+                          void switchProject(deployReceipt.id, {
+                            targetTab: 'canvas',
+                            targetMode: 'panorama'
+                          });
+                        }}
+                      >
+                        <Icon name="external" size={14} />
+                        <span>{t.receiptOpenCanvas}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="lg-pj-btn-outline"
+                        onClick={() => {
+                          void switchProject(deployReceipt.id, {
+                            targetTab: 'projects',
+                            targetSubTab: 'overview'
+                          });
+                        }}
+                      >
+                        <Icon name="folderKanban" size={14} />
+                        <span>{t.receiptManageProject}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="lg-btn-ghost"
+                        onClick={() => {
+                          setDeployReceipt(null);
+                          setDeployFile(null);
+                          setDeployProjectName('');
+                          setDeployCommitTitle('');
+                          setDeployChangelog('');
+                        }}
+                      >
+                        <Icon name="plus" size={13} />
+                        <span>{t.receiptPublishAnother}</span>
+                      </button>
+                    </div>
+
+                    <div className="lg-receipt-mcp">
+                      <button
+                        type="button"
+                        className="lg-receipt-mcp-toggle"
+                        aria-expanded={deployReceiptMcpOpen}
+                        onClick={() => setDeployReceiptMcpOpen(v => !v)}
+                      >
+                        <span className="lg-with-icon">
+                          <Icon name="plug" size={13} />
+                          <span>{t.receiptMcpHintTitle}</span>
+                        </span>
+                        <Icon
+                          name={deployReceiptMcpOpen ? 'chevronDown' : 'chevronRight'}
+                          size={13}
+                        />
+                      </button>
+                      {deployReceiptMcpOpen && (
+                        <div className="lg-receipt-mcp-body">
+                          <p>{mcpSnippet}</p>
+                          <button
+                            type="button"
+                            className="lg-btn-ghost lg-btn-xs"
+                            onClick={async () => {
+                              await copyTextToClipboard(mcpSnippet);
+                              showToast(t.copied);
+                            }}
+                          >
+                            <Icon name="copy" size={12} />
+                            <span>{t.receiptMcpHintCopy}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
               <>
                 <h1 className="lg-hero-title">{t.heroTitle}</h1>
                 <p className="lg-hero-sub">{t.heroSub}</p>
 
-                <div className="lg-card">
-                  <div
-                    className={`lg-dropzone ${dragging ? 'dragging' : ''}`}
-                    onDragOver={e => {
-                      e.preventDefault();
-                      setDragging(true);
-                    }}
-                    onDragLeave={() => setDragging(false)}
-                    onDrop={e => {
-                      e.preventDefault();
-                      setDragging(false);
-                      const f = e.dataTransfer.files?.[0];
-                      if (f) handleFileSelected(f);
-                    }}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <div className="lg-drop-icon">
-                      <Icon name="upload" size={20} />
+                <form className="lg-card lg-deploy-form-card" onSubmit={handleDeploySubmit}>
+                  {!deployFile ? (
+                    <div
+                      className={`lg-dropzone ${dragging ? 'dragging' : ''}`}
+                      onDragOver={e => {
+                        e.preventDefault();
+                        setDragging(true);
+                      }}
+                      onDragLeave={() => setDragging(false)}
+                      onDrop={e => {
+                        e.preventDefault();
+                        setDragging(false);
+                        const f = e.dataTransfer.files?.[0];
+                        if (f) handlePickDeployFile(f);
+                      }}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <div className="lg-drop-icon">
+                        <Icon name="uploadCloud" size={22} />
+                      </div>
+                      <div className="lg-drop-title">{uploading ? t.uploading : t.dropTitle}</div>
+                      <div className="lg-drop-hint">{t.dropHint}</div>
                     </div>
-                    <div className="lg-drop-title">{uploading ? t.uploading : t.dropTitle}</div>
-                    <div className="lg-drop-hint">{t.dropHint}</div>
+                  ) : (
+                    <div className="lg-deploy-file-pill">
+                      <div className="lg-deploy-file-main">
+                        <div className="lg-deploy-file-icon">
+                          <Icon name="file" size={18} />
+                        </div>
+                        <div className="lg-deploy-file-info">
+                          <strong title={deployFile.name}>{deployFile.name}</strong>
+                          <span>
+                            {formatFileSize(deployFile.size)} · {t.deploySelectedFileReady}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="lg-btn-ghost lg-btn-xs"
+                        disabled={uploading}
+                        onClick={() => setDeployFile(null)}
+                      >
+                        {t.deployRemoveFile}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="lg-deploy-fields">
+                    <div className="lg-deploy-field-row">
+                      <div className="lg-deploy-field">
+                        <label className="lg-settings-label" htmlFor="lg-deploy-name">
+                          {t.deployProjectNameLabel}
+                        </label>
+                        <input
+                          id="lg-deploy-name"
+                          type="text"
+                          className="lg-settings-input"
+                          maxLength={80}
+                          placeholder={t.deployProjectNamePlaceholder}
+                          disabled={uploading}
+                          value={deployProjectName}
+                          onChange={e => setDeployProjectName(e.target.value)}
+                        />
+                      </div>
+                      <div className="lg-deploy-field">
+                        <label className="lg-settings-label" htmlFor="lg-deploy-commit">
+                          {t.commitTitleLabel}
+                        </label>
+                        <input
+                          id="lg-deploy-commit"
+                          type="text"
+                          className="lg-settings-input"
+                          maxLength={72}
+                          placeholder={t.commitTitlePlaceholderInitial}
+                          disabled={uploading}
+                          value={deployCommitTitle}
+                          onChange={e => setDeployCommitTitle(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="lg-deploy-field">
+                      <label className="lg-settings-label" htmlFor="lg-deploy-changelog">
+                        {t.changelogLabel}
+                      </label>
+                      <textarea
+                        id="lg-deploy-changelog"
+                        className="lg-settings-textarea"
+                        maxLength={500}
+                        rows={2}
+                        placeholder={t.changelogPlaceholder}
+                        disabled={uploading}
+                        value={deployChangelog}
+                        onChange={e => setDeployChangelog(e.target.value)}
+                      />
+                    </div>
                   </div>
+
+                  <button
+                    type="submit"
+                    className={`lg-deploy-submit-btn ${deployFile ? 'is-ready' : ''}`}
+                    disabled={!deployFile || uploading}
+                  >
+                    <Icon name="upload" size={14} />
+                    <span>{uploading ? t.uploading : t.deploySubmitBtn}</span>
+                  </button>
 
                   <div style={{ textAlign: 'center' }}>
                     <button
                       type="button"
                       className="lg-sample-link"
                       disabled={uploading}
-                      onClick={() => handleTrySample()}
+                      onClick={() => void handleTrySample()}
                     >
                       {t.trySample}
                     </button>
                   </div>
-                </div>
+                </form>
               </>
-            ) : (
-              <div className="lg-card lg-share-card">
-                <div className="lg-share-header">
-                  <div className="lg-share-title-group">
-                    <span className="lg-dot-live" />
-                    <strong className="lg-share-name">{activeProject.name}</strong>
-                    <button
-                      type="button"
-                      className="lg-ver-pill clickable"
-                      title={t.versionHistory}
-                      onClick={e => {
-                        e.stopPropagation();
-                        setShowUserPopover(false);
-                        setShowProjectTree(false);
-                        setProjectTreePinned(false);
-                        setShowProjectPopover(true);
-                      }}
-                    >
-                      v{activeProject.currentVersion}
-                    </button>
-                    {activeProject.unreadPins > 0 && (
-                      <button
-                        type="button"
-                        className="lg-inbox-chip"
-                        onClick={() => {
-                          setReviewsPage('all');
-                          setReviewsStatus('all');
-                          setReviewsUnreadOnly(true);
-                          setNavTab('reviews');
-                        }}
-                      >
-                        {activeProject.unreadPins} {t.inboxUnread}
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="lg-share-top-actions">
-                    <button
-                      type="button"
-                      className="lg-btn-ghost lg-btn-sm"
-                      disabled={uploading}
-                      onClick={() => hotUpdateInputRef.current?.click()}
-                    >
-                      <span className="lg-with-icon">
-                        <Icon name="upload" size={13} />
-                        {t.updateVersion}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="lg-icon-btn"
-                      title={t.moreSettings}
-                      aria-label={t.moreSettings}
-                      onClick={openSettingsModal}
-                    >
-                      <Icon name="sliders" size={15} />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Single Clean URL Action Bar */}
-                <div className="lg-url-bar">
-                  <span className="lg-url-text" title={activeProject.shareUrl}>
-                    {activeProject.shareUrl}
-                  </span>
-                  <div className="lg-url-actions">
-                    <button type="button" className="lg-btn-primary" onClick={handleCopyShareUrl}>
-                      <span className="lg-with-icon">
-                        <Icon name={copied ? 'check' : 'copy'} size={13} />
-                        {copied ? t.copied : t.copyLink}
-                      </span>
-                    </button>
-                    {activeProject.passcodeEnabled && (
-                      <button
-                        type="button"
-                        className="lg-icon-btn lg-url-icon-btn"
-                        title={t.copyLinkPassword}
-                        aria-label={t.copyLinkPassword}
-                        onClick={handleCopyLinkWithPasscode}
-                      >
-                        <Icon name="key" size={14} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="lg-icon-btn lg-url-icon-btn"
-                      title={t.qrBtn}
-                      aria-label={t.qrBtn}
-                      onClick={() => {
-                        closePopovers();
-                        setShowQrModal(true);
-                      }}
-                    >
-                      <Icon name="qr" size={15} />
-                    </button>
-                    <a
-                      className="lg-btn-ghost"
-                      href={`/p/${activeProject.slug}`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      <span className="lg-with-icon">
-                        <Icon name="external" size={13} />
-                        {t.openVisitor}
-                      </span>
-                    </a>
-                  </div>
-                </div>
-
-                {/* Classic v1 Horizontal Security & Expiry Strip */}
-                <div className="lg-sec-controls">
-                  <div className="lg-sec-item">
-                    <button
-                      type="button"
-                      className={`lg-toggle-chip ${activeProject.passcodeEnabled ? 'active' : ''}`}
-                      disabled={settingsBusy}
-                      onClick={() =>
-                        handlePatchSettings({ passcodeEnabled: !activeProject.passcodeEnabled })
-                      }
-                    >
-                      <Icon name="lock" size={13} />
-                      <span>{t.passcodeLabel}</span>
-                      {activeProject.passcodeEnabled && (
-                        <span className="lg-pass-code-inline">{activeProject.passcode}</span>
-                      )}
-                      <span
-                        className={`lg-mini-switch ${activeProject.passcodeEnabled ? 'on' : ''}`}
-                        aria-hidden="true"
-                      >
-                        <span />
-                      </span>
-                    </button>
-                    {activeProject.passcodeEnabled && (
-                      <button
-                        type="button"
-                        className="lg-icon-btn"
-                        title={lang === 'zh' ? '更换口令' : 'Refresh passcode'}
-                        aria-label="Refresh passcode"
-                        disabled={settingsBusy}
-                        onClick={() => handlePatchSettings({ refreshPasscode: true })}
-                      >
-                        <Icon name="refresh" size={13} />
-                      </button>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`lg-toggle-chip ${activeProject.watermarkEnabled ? 'active' : ''}`}
-                    disabled={settingsBusy}
-                    onClick={() =>
-                      handlePatchSettings({ watermarkEnabled: !activeProject.watermarkEnabled })
-                    }
-                  >
-                    <Icon name="shield" size={13} />
-                    <span>{t.watermarkLabel}</span>
-                    <span
-                      className={`lg-mini-switch ${activeProject.watermarkEnabled ? 'on' : ''}`}
-                      aria-hidden="true"
-                    >
-                      <span />
-                    </span>
-                  </button>
-
-                  {(() => {
-                    const sourcePull = resolveSourcePull(activeProject.sourcePull);
-                    const sourcePullActive = sourcePull.enabled && sourcePull.hasKey;
-                    return (
-                      <div className="lg-sec-item">
-                        <button
-                          type="button"
-                          role={sourcePull.hasKey ? 'switch' : undefined}
-                          aria-checked={sourcePull.hasKey ? sourcePull.enabled : undefined}
-                          className={`lg-toggle-chip ${sourcePullActive ? 'active' : ''}`}
-                          disabled={settingsBusy}
-                          onClick={e => {
-                            if (sourcePull.hasKey) {
-                              void handlePatchSettings({ sourcePullEnabled: !sourcePull.enabled });
-                            } else {
-                              openSourcePullModal(e.currentTarget);
-                            }
-                          }}
-                        >
-                          <Icon name="download" size={13} />
-                          <span>{t.sourcePullLabel}</span>
-                          {!sourcePull.hasKey && (
-                            <span className="lg-sec-hint-inline">{t.sourcePullNeedsKey}</span>
-                          )}
-                          <span
-                            className={`lg-mini-switch ${sourcePullActive ? 'on' : ''}`}
-                            aria-hidden="true"
-                          >
-                            <span />
-                          </span>
-                        </button>
-                        <button
-                          ref={sourcePullManageBtnRef}
-                          type="button"
-                          className="lg-icon-btn"
-                          title={t.sourcePullManage}
-                          aria-label={t.sourcePullManage}
-                          disabled={settingsBusy}
-                          onClick={e => openSourcePullModal(e.currentTarget)}
-                        >
-                          <Icon name="key" size={13} />
-                        </button>
-                      </div>
-                    );
-                  })()}
-
-                  {(() => {
-                    const shareToolbarOn = activeProject.shareToolbarEnabled !== false;
-                    return (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shareToolbarOn}
-                        className={`lg-toggle-chip ${shareToolbarOn ? 'active' : ''}`}
-                        title={t.shareToolbarHint}
-                        aria-label={t.shareToolbarAria}
-                        disabled={settingsBusy}
-                        onClick={() =>
-                          handlePatchSettings({ shareToolbarEnabled: !shareToolbarOn })
-                        }
-                      >
-                        <Icon name="panelTop" size={13} />
-                        <span>{t.shareToolbarLabel}</span>
-                        {!shareToolbarOn && (
-                          <span className="lg-sec-hint-inline is-muted">
-                            {t.shareToolbarOffBadge}
-                          </span>
-                        )}
-                        <span
-                          className={`lg-mini-switch ${shareToolbarOn ? 'on' : ''}`}
-                          aria-hidden="true"
-                        >
-                          <span />
-                        </span>
-                      </button>
-                    );
-                  })()}
-
-                  {(() => {
-                    const shareAiChatOn = activeProject.shareAiChatEnabled !== false;
-                    return (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shareAiChatOn}
-                        className={`lg-toggle-chip ${shareAiChatOn ? 'active' : ''}`}
-                        title={t.shareAiChatHint}
-                        aria-label={t.shareAiChatLabel}
-                        disabled={settingsBusy}
-                        onClick={() =>
-                          handlePatchSettings({ shareAiChatEnabled: !shareAiChatOn })
-                        }
-                      >
-                        <Icon name="sparkles" size={13} />
-                        <span>{t.shareAiChatLabel}</span>
-                        <span
-                          className={`lg-mini-switch ${shareAiChatOn ? 'on' : ''}`}
-                          aria-hidden="true"
-                        >
-                          <span />
-                        </span>
-                      </button>
-                    );
-                  })()}
-
-                  <button
-                    type="button"
-                    className="lg-toggle-chip"
-                    disabled={settingsBusy}
-                    onClick={() => {
-                      const nextDays =
-                        activeProject.expiryDays === 7
-                          ? 30
-                          : activeProject.expiryDays === 30
-                            ? 0
-                            : 7;
-                      handlePatchSettings({ expiryDays: nextDays });
-                    }}
-                  >
-                    <Icon name="clock" size={13} />
-                    <span>
-                      {activeProject.expiryDays === 7
-                        ? t.expiry7
-                        : activeProject.expiryDays === 30
-                          ? t.expiry30
-                          : t.expiry0}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Subtle Bottom Project Switcher Pills (Classic v1 Touch) */}
-            {projects.length > 0 && (
-              <div className="lg-recent-strip">
-                {projects.slice(0, 5).map(p => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`lg-recent-pill ${
-                      !showNewDeployDropzone && activeProject?.id === p.id ? 'current' : ''
-                    }`}
-                    onClick={() => switchProject(p.id)}
-                  >
-                    <span>{p.name}</span>
-                    <span className="lg-recent-ver">v{p.currentVersion}</span>
-                    {p.unreadPins > 0 && <span className="lg-pill-badge">{p.unreadPins}</span>}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className={`lg-recent-pill ${showNewDeployDropzone ? 'current' : ''}`}
-                  onClick={() => setShowNewDeployDropzone(v => !v)}
-                >
-                  <Icon name="plus" size={12} />
-                  <span>{t.newDeploy}</span>
-                </button>
-              </div>
             )}
           </div>
         )}
 
-        {/* ==================== 2. CANVAS VIEW (PAGE FLOW & INTERACTIVE STAGE) ==================== */}
+        {/* ==================== 3. CANVAS VIEW (DOCKED 3-COLUMN STAGE) ==================== */}
+        {navTab === 'canvas' && !activeProject && renderNoProjectState()}
         {navTab === 'canvas' && activeProject && (
           <div className="lg-canvas-wrap">
             <div className="lg-canvas-head">
               <div className="lg-subtoolbar">
-              <button
-                type="button"
-                className={`lg-sub-btn ${canvasMode === 'panorama' ? 'active' : ''}`}
-                aria-pressed={canvasMode === 'panorama'}
-                onClick={() => {
-                  setFocusRequest(null);
-                  setCanvasMode('panorama');
-                }}
-              >
-                {t.modePanorama}
-              </button>
-              <button
-                type="button"
-                className={`lg-sub-btn ${canvasMode === 'live' ? 'active' : ''}`}
-                aria-pressed={canvasMode === 'live'}
-                onClick={() => {
-                  setFocusRequest(null);
-                  setCanvasMode('live');
-                }}
-              >
-                {t.modeLive}
-              </button>
+                <button
+                  type="button"
+                  className={`lg-sub-btn lg-rail-mobile-trigger ${mobileRailOpen ? 'active' : ''}`}
+                  aria-label={t.canvasRailToggleAria}
+                  aria-expanded={mobileRailOpen}
+                  onClick={() => setMobileRailOpen(v => !v)}
+                >
+                  <Icon name="sidebar" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`lg-sub-btn ${canvasMode === 'panorama' ? 'active' : ''}`}
+                  aria-pressed={canvasMode === 'panorama'}
+                  onClick={() => {
+                    setFocusRequest(null);
+                    setCanvasMode('panorama');
+                  }}
+                >
+                  {t.modePanorama}
+                </button>
+                <button
+                  type="button"
+                  className={`lg-sub-btn ${canvasMode === 'live' ? 'active' : ''}`}
+                  aria-pressed={canvasMode === 'live'}
+                  onClick={() => {
+                    setFocusRequest(null);
+                    setCanvasMode('live');
+                  }}
+                >
+                  {t.modeLive}
+                </button>
 
-              {canvasMode === 'live' && (
-                <>
-                  <span className="lg-toolbar-divider" aria-hidden="true" />
-                  <button
-                    type="button"
-                    className={`lg-sub-btn lg-vp-toggle ${viewportMode === 'desktop' ? 'active' : ''}`}
-                    aria-pressed={viewportMode === 'desktop'}
-                    onClick={() => setViewportMode('desktop')}
-                  >
-                    <span className="lg-with-icon">
-                      <Icon name="monitor" size={13} />
-                      {t.vpDesktop}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`lg-sub-btn lg-vp-toggle ${viewportMode === 'mobile' ? 'active' : ''}`}
-                    aria-pressed={viewportMode === 'mobile'}
-                    onClick={() => setViewportMode('mobile')}
-                  >
-                    <span className="lg-with-icon">
-                      <Icon name="phone" size={13} />
-                      {t.vpMobile}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`lg-sub-btn ${pinMode ? 'pin-on' : ''}`}
-                    aria-pressed={pinMode}
-                    onClick={toggleIframePinMode}
-                  >
-                    <span className="lg-with-icon">
-                      <Icon name="pin" size={13} />
-                      {pinMode ? t.pinModeActive : t.pinModeBtn}
-                    </span>
-                  </button>
-
-                  {pageOptions.length > 1 && (
-                    <select
-                      className="lg-page-select"
-                      aria-label={t.pageSwitcherLabel}
-                      value={visiblePagePath}
-                      onChange={e => jumpToLivePage(e.target.value)}
+                {canvasMode === 'live' && (
+                  <>
+                    <span className="lg-toolbar-divider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className={`lg-sub-btn lg-vp-toggle ${viewportMode === 'desktop' ? 'active' : ''}`}
+                      aria-pressed={viewportMode === 'desktop'}
+                      onClick={() => setViewportMode('desktop')}
                     >
-                      {!pageOptions.some(p => p.path === visiblePagePath) && (
-                        <option value={visiblePagePath}>{visiblePagePath}</option>
-                      )}
-                      {groupedPageOptions
-                        ? groupedPageOptions.map(group => (
-                            <optgroup key={group.id} label={group.label}>
-                              {group.pages.map(page => (
-                                <option key={page.path} value={page.path}>
-                                  {page.title}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))
-                        : pageOptions.map(page => (
-                            <option key={page.path} value={page.path}>
-                              {page.title}
-                            </option>
-                          ))}
-                    </select>
-                  )}
+                      <span className="lg-with-icon">
+                        <Icon name="monitor" size={13} />
+                        {t.vpDesktop}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`lg-sub-btn lg-vp-toggle ${viewportMode === 'mobile' ? 'active' : ''}`}
+                      aria-pressed={viewportMode === 'mobile'}
+                      onClick={() => setViewportMode('mobile')}
+                    >
+                      <span className="lg-with-icon">
+                        <Icon name="phone" size={13} />
+                        {t.vpMobile}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`lg-sub-btn ${pinMode ? 'pin-on' : ''}`}
+                      aria-pressed={pinMode}
+                      disabled={isPreviewingHistorical}
+                      title={isPreviewingHistorical ? t.gitHistoricalPinDisabled : undefined}
+                      onClick={toggleIframePinMode}
+                    >
+                      <span className="lg-with-icon">
+                        <Icon name="pin" size={13} />
+                        {pinMode ? t.pinModeActive : t.pinModeBtn}
+                      </span>
+                    </button>
 
+                    {livePageOptions.length > 1 && (
+                      <select
+                        className="lg-page-select"
+                        aria-label={t.pageSwitcherLabel}
+                        value={visiblePagePath}
+                        onChange={e => jumpToLivePage(e.target.value)}
+                      >
+                        {!livePageOptions.some(p => p.path === visiblePagePath) && (
+                          <option value={visiblePagePath}>{visiblePagePath}</option>
+                        )}
+                        {liveGroupedPageOptions
+                          ? liveGroupedPageOptions.map(group => (
+                              <optgroup key={group.id} label={group.label}>
+                                {group.pages.map(page => (
+                                  <option key={page.path} value={page.path}>
+                                    {page.title}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))
+                          : livePageOptions.map(page => (
+                              <option key={page.path} value={page.path}>
+                                {page.title}
+                              </option>
+                            ))}
+                      </select>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="lg-canvas-summary">
+                {canvasMode === 'panorama' && (
+                  <>
+                    <span>
+                      {canvasMetrics.reqCount > 0 ? `${canvasMetrics.reqCount} ${t.flowReqs} · ` : ''}
+                      {canvasMetrics.pageCount} {t.flowPages} · {canvasMetrics.edgeCount} {t.flowLinks}
+                    </span>
+                    <span className="lg-summary-sep" aria-hidden="true" />
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="lg-canvas-head-chip"
+                  onClick={handleCopyShareUrl}
+                >
+                  <Icon name={copied ? 'check' : 'copy'} size={12} />
+                  <span>{copied ? t.copied : t.copyLink}</span>
+                </button>
+                {canvasMode === 'panorama' ? (
                   <button
                     type="button"
-                    className={`lg-sub-btn ${pageNotesOpen ? 'active' : ''}`}
+                    className="lg-canvas-head-chip is-emerald"
+                    onClick={() => {
+                      setReviewsPage('all');
+                      setReviewsStatus('all');
+                      setReviewsUnreadOnly(activeProject.unreadPins > 0);
+                      setNavTab('reviews');
+                    }}
+                  >
+                    {openPinCount} {t.inboxPending}
+                    {activeProject.unreadPins > 0 && ` · ${activeProject.unreadPins} ${t.inboxUnread}`}
+                  </button>
+                ) : !isPreviewingHistorical ? (
+                  <button
+                    type="button"
+                    className={`lg-canvas-head-chip ${pageNotesOpen ? 'is-emerald' : ''}`}
                     aria-expanded={pageNotesOpen}
                     onClick={() => {
                       closePopovers();
                       setPageNotesOpen(v => !v);
                     }}
                   >
-                    <span className="lg-with-icon">
-                      <Icon name="inbox" size={13} />
+                    <Icon name="inbox" size={12} />
+                    <span>
                       {t.pageNotes}
                       {pagePins.length > 0 ? ` (${pagePins.length})` : ''}
                     </span>
                   </button>
-                </>
-              )}
-            </div>
-
-            <div className="lg-canvas-summary">
-              <span>
-                {canvasMetrics.reqCount > 0 ? `${canvasMetrics.reqCount} ${t.flowReqs} · ` : ''}
-                {canvasMetrics.pageCount} {t.flowPages} · {canvasMetrics.edgeCount} {t.flowLinks}
-              </span>
-              <span className="lg-summary-sep" aria-hidden="true" />
-              <button type="button" className="lg-summary-link" onClick={handleCopyShareUrl}>
-                <span className="lg-with-icon">
-                  <Icon name={copied ? 'check' : 'copy'} size={12} />
-                  {copied ? t.copied : t.copyLink}
-                </span>
-              </button>
-              <span className="lg-summary-sep" aria-hidden="true" />
-              <button
-                type="button"
-                className="lg-summary-link"
-                onClick={() => {
-                  setReviewsPage('all');
-                  setReviewsStatus('all');
-                  setReviewsUnreadOnly(activeProject.unreadPins > 0);
-                  setNavTab('reviews');
-                }}
-              >
-                {openPinCount} {t.inboxPending}
-                {activeProject.unreadPins > 0 && ` · ${activeProject.unreadPins} ${t.inboxUnread}`}
-              </button>
-            </div>
-            </div>
-
-            {canvasMode === 'panorama' ? (
-              <div className="lg-pano-board">
-                <PanoramaGraph
-                  projectKey={`${activeProject.id}:v${activeProject.currentVersion}`}
-                  layoutKey={`${activeProject.id}:v${activeProject.currentVersion}`}
-                  nodes={activeProject.panorama.nodes}
-                  edges={activeProject.panorama.edges}
-                  entryFile={activeProject.entryFile}
-                  pins={activeProject.pins}
-                  lang={lang}
-                  requirements={activeRequirements}
-                  selectedRequirementId={selectedRequirementId}
-                  focusRequest={focusRequest}
-                  initialCardOffsets={activeProject.panorama.cardOffsets}
-                  initialViewport={activeProject.panorama.viewport}
-                  onConsumeFocusRequest={seq =>
-                    setFocusRequest(prev => (prev && prev.seq === seq ? null : prev))
-                  }
-                  registerFlushViewport={fn => {
-                    panoramaFlushViewportRef.current = fn;
-                  }}
-                  onSaveCardOffsets={offsets =>
-                    void handleSavePanoramaLayout(
-                      offsets,
-                      activeProject.id,
-                      activeProject.currentVersion
-                    )
-                  }
-                  onSaveViewport={viewport =>
-                    void handleSavePanoramaViewport(
-                      viewport,
-                      activeProject.id,
-                      activeProject.currentVersion
-                    )
-                  }
-                  onSelectRequirement={reqId => {
-                    setSelectedRequirementId(reqId);
-                    if (reqId === null) setFocusRequest(null);
-                  }}
-                  onOpenPage={pagePath => jumpToLivePage(pagePath, false)}
-                  onOpenPagePins={pagePath => {
-                    setReviewsPage(pagePath);
-                    setReviewsStatus('all');
-                    setReviewsUnreadOnly(false);
-                    setNavTab('reviews');
-                  }}
-                />
+                ) : null}
               </div>
-            ) : (
-              <div className={`lg-live-wrap ${viewportMode === 'mobile' ? 'is-mobile' : ''}`}>
-                <div
-                  className={`lg-iframe-stage ${viewportMode === 'mobile' ? 'mobile' : ''} ${
-                    pageNotesOpen ? 'with-notes' : ''
-                  }`}
-                >
-                  {activeProject.passcodeEnabled || siteMetaStatus === 'ready' ? (
-                    <iframe
-                      key={`${activeProject.id}:${activeProject.currentVersion}:${activeProject.passcodeEnabled ? 1 : 0}:${useIsolatedPreview ? 1 : 0}:${iframeNavSeq}`}
-                      ref={iframeRef}
-                      title={activeProject.name}
-                      src={buildIframeSrc(
-                        activeProject.slug,
-                        activeProject.currentVersion,
-                        iframeTargetRoute,
-                        locatePinId,
-                        activeProject.passcodeEnabled
-                      )}
-                    />
-                  ) : siteMetaStatus === 'error' ? (
-                    <div
-                      role="alert"
-                      style={{
-                        width: '100%',
-                        height: '100%',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 12,
-                        background: '#FFFFFF',
-                        color: '#475569',
-                        fontSize: 13
+            </div>
+
+            <div className="lg-canvas-body">
+              <CanvasSidebar
+                project={activeProject}
+                projects={projects}
+                requirements={
+                  canvasMode === 'live' && isPreviewingHistorical
+                    ? liveRequirements
+                    : activeRequirements
+                }
+                displayNodes={
+                  canvasMode === 'live' && isPreviewingHistorical
+                    ? historicalMatch?.panorama.nodes ?? []
+                    : undefined
+                }
+                displayEntryFile={
+                  canvasMode === 'live' && isPreviewingHistorical
+                    ? historicalMatch?.entryFile
+                    : undefined
+                }
+                isHistoricalPreview={canvasMode === 'live' && isPreviewingHistorical}
+                canvasMode={canvasMode}
+                visiblePagePath={visiblePagePath}
+                selectedRequirementId={selectedRequirementId}
+                railTab={activeCanvasRailTab}
+                previewVersion={previewVersion}
+                copied={copied}
+                uploading={uploading}
+                mobileOpen={mobileRailOpen}
+                lang={lang}
+                onChangeRailTab={tab => {
+                  if (canvasMode === 'panorama') {
+                    setRailTabPanorama(tab);
+                  } else {
+                    setRailTabLive(tab);
+                  }
+                }}
+                onCloseMobile={() => setMobileRailOpen(false)}
+                onCopyShareUrl={handleCopyShareUrl}
+                onOpenSettings={() => {
+                  setProjectSubTab('settings');
+                  setNavTab('projects');
+                }}
+                onSelectPanorama={() => {
+                  setFocusRequest(null);
+                  setCanvasMode('panorama');
+                }}
+                onSelectRequirement={reqId => {
+                  setSelectedRequirementId(reqId);
+                  focusSeqRef.current += 1;
+                  setFocusRequest({
+                    projectKey: `${activeProject.id}:v${activeProject.currentVersion}`,
+                    requirementId: reqId,
+                    seq: focusSeqRef.current
+                  });
+                }}
+                onSelectPage={pagePath => jumpToLivePage(pagePath, false)}
+                onSwitchProject={projectId => void switchProject(projectId)}
+                onViewAllProjects={() => setNavTab('projects')}
+                onOpenHotUpdate={openHotUpdateModal}
+                onPreviewVersion={handlePreviewHistoricalVersion}
+                onReturnToHead={handleReturnToHead}
+                onRequestRollback={ver => {
+                  closePopovers();
+                  setConfirmDialog({ kind: 'rollback', version: ver });
+                }}
+                onVersionMetaUpdated={handleVersionMetaUpdated}
+                onToast={showToast}
+              />
+
+              <div className="lg-canvas-stage">
+                {canvasMode === 'panorama' ? (
+                  <div className="lg-pano-board">
+                    <PanoramaGraph
+                      projectKey={`${activeProject.id}:v${activeProject.currentVersion}`}
+                      layoutKey={`${activeProject.id}:v${activeProject.currentVersion}`}
+                      nodes={activeProject.panorama.nodes}
+                      edges={activeProject.panorama.edges}
+                      entryFile={activeProject.entryFile}
+                      pins={activeProject.pins}
+                      lang={lang}
+                      requirements={activeRequirements}
+                      selectedRequirementId={selectedRequirementId}
+                      focusRequest={focusRequest}
+                      initialCardOffsets={activeProject.panorama.cardOffsets}
+                      initialViewport={activeProject.panorama.viewport}
+                      onConsumeFocusRequest={seq =>
+                        setFocusRequest(prev => (prev && prev.seq === seq ? null : prev))
+                      }
+                      registerFlushViewport={fn => {
+                        panoramaFlushViewportRef.current = fn;
                       }}
-                    >
-                      <span>
-                        {lang === 'zh'
-                          ? '预览配置加载失败，请重试以恢复交互与批注桥接'
-                          : 'Failed to load preview settings. Retry to restore live preview.'}
-                      </span>
-                      <button
-                        type="button"
-                        className="lg-btn-pill"
-                        onClick={() => setSiteMetaRetrySeq(seq => seq + 1)}
-                      >
-                        {lang === 'zh' ? '重试加载' : 'Retry'}
-                      </button>
-                    </div>
-                  ) : (
-                    <div
-                      aria-busy="true"
-                      aria-label={activeProject.name}
-                      style={{ width: '100%', height: '100%', background: '#FFFFFF' }}
+                      onSaveCardOffsets={offsets =>
+                        void handleSavePanoramaLayout(
+                          offsets,
+                          activeProject.id,
+                          activeProject.currentVersion
+                        )
+                      }
+                      onSaveViewport={viewport =>
+                        void handleSavePanoramaViewport(
+                          viewport,
+                          activeProject.id,
+                          activeProject.currentVersion
+                        )
+                      }
+                      onSelectRequirement={reqId => {
+                        setSelectedRequirementId(reqId);
+                        if (reqId === null) setFocusRequest(null);
+                      }}
+                      onOpenPage={pagePath => jumpToLivePage(pagePath, false)}
+                      onOpenPagePins={pagePath => {
+                        setReviewsPage(pagePath);
+                        setReviewsStatus('all');
+                        setReviewsUnreadOnly(false);
+                        setNavTab('reviews');
+                      }}
                     />
-                  )}
-                </div>
-
-                {pageNotesOpen && (
-                  <>
-                    <div
-                      className="lg-sheet-backdrop"
-                      aria-hidden="true"
-                      onClick={() => setPageNotesOpen(false)}
-                    />
-                    <aside
-                      className="lg-side-drawer"
-                      aria-label={t.pageNotes}
-                      onClick={e => e.stopPropagation()}
-                    >
-                      <div className="lg-side-drawer-head">
-                      <strong>
-                        {t.pageNotes} · {pageTitle}
-                      </strong>
-                      <button
-                        type="button"
-                        className="lg-icon-btn"
-                        aria-label={t.closeBtn}
-                        onClick={() => setPageNotesOpen(false)}
-                      >
-                        <Icon name="close" />
-                      </button>
-                    </div>
-
-                    {pagePins.length === 0 ? (
-                      <p className="lg-side-drawer-empty">{t.pageNotesEmpty}</p>
-                    ) : (
-                      <div className="lg-side-drawer-list">
-                        {pagePins.map(pin => {
-                          const prompt = lang === 'zh' ? pin.aiPromptZh : pin.aiPromptEn;
-                          const reason = lang === 'zh' ? pin.aiReasonZh : pin.aiReasonEn;
-                          return (
-                            <div className="lg-page-note" key={pin.id}>
-                              <div className="lg-page-note-top">
-                                <strong>#{pin.pinIndex}</strong>
-                                <div className="lg-status-pills">
-                                  {(['open', 'resolved', 'synced'] as const).map(st => (
-                                    <button
-                                      key={st}
-                                      type="button"
-                                      className={`lg-status-pill ${pin.status === st ? 'active' : ''}`}
-                                      onClick={() => setPinStatus(pin.id, st)}
-                                    >
-                                      {st === 'open'
-                                        ? t.pinStatusOpen
-                                        : st === 'resolved'
-                                          ? t.pinStatusResolved
-                                          : t.pinStatusSynced}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                              <p>{pin.content}</p>
-                              {(pin.anchorText || pin.anchorSelector) && (
-                                <button
-                                  type="button"
-                                  className="lg-anchor-chip"
-                                  onClick={() => jumpToLivePage(pin.pagePath, true, pin)}
-                                >
-                                  <Icon name="pin" size={11} />
-                                  <span>{pin.anchorText || pin.anchorSelector}</span>
-                                </button>
-                              )}
-                              <div className="lg-page-note-ai">
-                                <span className={`lg-verdict ${pin.aiVerdict || 'pending'}`}>
-                                  {pin.aiVerdict ? verdictLabel(pin.aiVerdict) : t.inboxAiPending}
-                                </span>
-                                {reason && <span>{reason}</span>}
-                              </div>
-                              {prompt && (
-                                <button
-                                  type="button"
-                                  className="lg-btn-primary lg-btn-xs"
-                                  onClick={() => copyPinPrompt(prompt)}
-                                >
-                                  <span className="lg-with-icon">
-                                    <Icon name="copy" size={12} />
-                                    {t.copyPrompt}
-                                  </span>
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
+                  </div>
+                ) : (
+                  <div className="lg-live-stage-col">
+                    {isPreviewingHistorical && previewVersion !== null && (
+                      <div className="lg-hist-banner" role="status">
+                        <div className="lg-hist-banner-text">
+                          <Icon name="history" size={14} />
+                          <span>
+                            {t.gitHistoricalBannerPrefix} <strong>v{previewVersion}</strong>（
+                            {t.gitHistoricalBannerCurrent} v{activeProject.currentVersion}）
+                          </span>
+                        </div>
+                        <div className="lg-hist-banner-actions">
+                          <button
+                            type="button"
+                            className="lg-hist-btn"
+                            onClick={handleReturnToHead}
+                          >
+                            {t.gitReturnHeadBtn} v{activeProject.currentVersion}
+                          </button>
+                          <button
+                            type="button"
+                            className="lg-hist-btn is-primary"
+                            onClick={() =>
+                              setConfirmDialog({ kind: 'rollback', version: previewVersion })
+                            }
+                          >
+                            {t.rollbackBtn}
+                          </button>
+                        </div>
                       </div>
                     )}
-                  </aside>
-                  </>
+
+                    <div className={`lg-live-wrap ${viewportMode === 'mobile' ? 'is-mobile' : ''}`}>
+                      <div
+                        className={`lg-iframe-stage ${viewportMode === 'mobile' ? 'mobile' : ''} ${
+                          pageNotesOpen ? 'with-notes' : ''
+                        }`}
+                      >
+                        {activeProject.passcodeEnabled || siteMetaStatus === 'ready' ? (
+                          <iframe
+                            key={`${activeProject.id}:${effectiveLiveVersion}:${activeProject.passcodeEnabled ? 1 : 0}:${useIsolatedPreview ? 1 : 0}:${iframeNavSeq}`}
+                            ref={iframeRef}
+                            title={activeProject.name}
+                            src={buildIframeSrc(
+                              activeProject.slug,
+                              effectiveLiveVersion,
+                              iframeTargetRoute,
+                              isPreviewingHistorical ? null : locatePinId,
+                              activeProject.passcodeEnabled,
+                              isPreviewingHistorical
+                            )}
+                          />
+                        ) : siteMetaStatus === 'error' ? (
+                          <div
+                            role="alert"
+                            style={{
+                              width: '100%',
+                              height: '100%',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 12,
+                              background: '#FFFFFF',
+                              color: '#475569',
+                              fontSize: 13
+                            }}
+                          >
+                            <span>
+                              {lang === 'zh'
+                                ? '预览配置加载失败，请重试以恢复交互与批注桥接'
+                                : 'Failed to load preview settings. Retry to restore live preview.'}
+                            </span>
+                            <button
+                              type="button"
+                              className="lg-btn-pill"
+                              onClick={() => setSiteMetaRetrySeq(seq => seq + 1)}
+                            >
+                              {lang === 'zh' ? '重试加载' : 'Retry'}
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            aria-busy="true"
+                            aria-label={activeProject.name}
+                            style={{ width: '100%', height: '100%', background: '#FFFFFF' }}
+                          />
+                        )}
+                      </div>
+
+                      {pageNotesOpen && !isPreviewingHistorical && (
+                        <>
+                          <div
+                            className="lg-sheet-backdrop"
+                            aria-hidden="true"
+                            onClick={() => setPageNotesOpen(false)}
+                          />
+                          <aside
+                            className="lg-side-drawer"
+                            aria-label={t.pageNotes}
+                            onClick={e => e.stopPropagation()}
+                          >
+                            <div className="lg-side-drawer-head">
+                              <strong>
+                                {t.pageNotes} · {pageTitle}
+                              </strong>
+                              <button
+                                type="button"
+                                className="lg-icon-btn"
+                                aria-label={t.closeBtn}
+                                onClick={() => setPageNotesOpen(false)}
+                              >
+                                <Icon name="close" />
+                              </button>
+                            </div>
+
+                            {pagePins.length === 0 ? (
+                              <p className="lg-side-drawer-empty">{t.pageNotesEmpty}</p>
+                            ) : (
+                              <div className="lg-side-drawer-list">
+                                {pagePins.map(pin => {
+                                  const prompt = lang === 'zh' ? pin.aiPromptZh : pin.aiPromptEn;
+                                  const reason = lang === 'zh' ? pin.aiReasonZh : pin.aiReasonEn;
+                                  return (
+                                    <div className="lg-page-note" key={pin.id}>
+                                      <div className="lg-page-note-top">
+                                        <strong>#{pin.pinIndex}</strong>
+                                        <div className="lg-status-pills">
+                                          {(['open', 'resolved', 'synced'] as const).map(st => (
+                                            <button
+                                              key={st}
+                                              type="button"
+                                              className={`lg-status-pill ${pin.status === st ? 'active' : ''}`}
+                                              onClick={() => setPinStatus(pin.id, st)}
+                                            >
+                                              {st === 'open'
+                                                ? t.pinStatusOpen
+                                                : st === 'resolved'
+                                                  ? t.pinStatusResolved
+                                                  : t.pinStatusSynced}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                      <p>{pin.content}</p>
+                                      {(pin.anchorText || pin.anchorSelector) && (
+                                        <button
+                                          type="button"
+                                          className="lg-anchor-chip"
+                                          onClick={() => jumpToLivePage(pin.pagePath, true, pin)}
+                                        >
+                                          <Icon name="pin" size={11} />
+                                          <span>{pin.anchorText || pin.anchorSelector}</span>
+                                        </button>
+                                      )}
+                                      <div className="lg-page-note-ai">
+                                        <span className={`lg-verdict ${pin.aiVerdict || 'pending'}`}>
+                                          {pin.aiVerdict ? verdictLabel(pin.aiVerdict) : t.inboxAiPending}
+                                        </span>
+                                        {reason && <span>{reason}</span>}
+                                      </div>
+                                      {prompt && (
+                                        <button
+                                          type="button"
+                                          className="lg-btn-primary lg-btn-xs"
+                                          onClick={() => copyPinPrompt(prompt)}
+                                        >
+                                          <span className="lg-with-icon">
+                                            <Icon name="copy" size={12} />
+                                            {t.copyPrompt}
+                                          </span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </aside>
+                        </>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
-            )}
+            </div>
           </div>
         )}
 
-        {/* ==================== 3. REVIEWS WORKSPACE (FULL-WIDTH MASTER-DETAIL) ==================== */}
+        {/* ==================== 4. REVIEWS WORKSPACE (FULL-WIDTH MASTER-DETAIL) ==================== */}
+        {navTab === 'reviews' && !activeProject && renderNoProjectState()}
         {navTab === 'reviews' && activeProject && (
           <ReviewsWorkspace
             key={activeProject.id}
@@ -3873,7 +4240,8 @@ export function App() {
           />
         )}
 
-        {/* ==================== 4. PRD SPECIFICATION WORKSPACE (FULL-WIDTH TWO-PANE) ==================== */}
+        {/* ==================== 5. PRD SPECIFICATION WORKSPACE (FULL-WIDTH TWO-PANE) ==================== */}
+        {navTab === 'prd' && !activeProject && renderNoProjectState()}
         {navTab === 'prd' && activeProject && (
           <PrdWorkspace
             key={activeProject.id}
@@ -3919,7 +4287,7 @@ export function App() {
       </main>
 
       {/* ==================== Bottom Floating ⌘J Multi-Turn AI Review Spotlight ==================== */}
-      {!mcpGuideOpen && activeProject && navTab !== 'deploy' && (
+      {!mcpGuideOpen && activeProject && navTab !== 'deploy' && navTab !== 'projects' && (
         <ReviewSpotlight
           key={activeProject.id}
           projectId={activeProject.id}
@@ -3949,99 +4317,6 @@ export function App() {
           }}
           onToast={showToast}
         />
-      )}
-
-      {/* ==================== Project Settings Modal (Progressive Disclosure) ==================== */}
-      {showSettingsModal && activeProject && (
-        <div className="lg-modal-layer" role="presentation">
-          <div className="lg-modal-backdrop" onClick={() => setShowSettingsModal(false)} />
-          <form
-            className="lg-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t.moreSettings}
-            onSubmit={saveProjectSettings}
-          >
-            <div className="lg-modal-head">
-              <strong>{t.moreSettings}</strong>
-              <button
-                type="button"
-                className="lg-icon-btn"
-                aria-label={t.closeBtn}
-                onClick={() => setShowSettingsModal(false)}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-            <div className="lg-modal-body">
-              <div>
-                <label className="lg-settings-label">{t.projectNameLabel}</label>
-                <input
-                  className="lg-settings-input"
-                  value={settingsName}
-                  maxLength={80}
-                  onChange={e => setSettingsName(e.target.value)}
-                />
-              </div>
-
-              <div>
-                <label className="lg-settings-label">{t.customSlugLabel}</label>
-                <div className="lg-settings-slug-row">
-                  <span className="lg-settings-slug-prefix">/p/</span>
-                  <input
-                    className="lg-settings-input"
-                    value={settingsSlug}
-                    maxLength={32}
-                    onChange={e =>
-                      setSettingsSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
-                    }
-                  />
-                </div>
-                <div className="lg-settings-hint">{t.slugHint}</div>
-              </div>
-
-              <div>
-                <label className="lg-settings-label">{t.watermarkTextLabel}</label>
-                <input
-                  className="lg-settings-input"
-                  value={settingsWatermark}
-                  maxLength={100}
-                  placeholder={t.watermarkPlaceholder}
-                  onChange={e => setSettingsWatermark(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="lg-modal-actions lg-modal-actions-split">
-              <button
-                type="button"
-                className="lg-btn-danger-ghost"
-                onClick={() => {
-                  closePopovers();
-                  setConfirmInput('');
-                  setConfirmDialog({ kind: 'delete-project' });
-                }}
-              >
-                <span className="lg-with-icon">
-                  <Icon name="trash" size={13} />
-                  {t.deleteProject}
-                </span>
-              </button>
-              <div className="lg-modal-actions-right">
-                <button
-                  type="button"
-                  className="lg-btn-ghost"
-                  onClick={() => setShowSettingsModal(false)}
-                >
-                  {t.cancelBtn}
-                </button>
-                <button type="submit" className="lg-btn-primary" disabled={settingsSaving}>
-                  {t.saveBtn}
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
       )}
 
       {/* ==================== Change Account Password Modal ==================== */}
@@ -4175,6 +4450,132 @@ export function App() {
         </div>
       )}
 
+      {/* ==================== Hot-Update New Version Modal ==================== */}
+      {showHotUpdateModal && activeProject && (
+        <div className="lg-modal-layer" role="presentation">
+          <div className="lg-modal-backdrop" onClick={closeHotUpdateModal} />
+          <form
+            className="lg-modal lg-hotupdate-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.hotUpdateModalTitle}
+            onSubmit={handleHotUpdateSubmit}
+          >
+            <div className="lg-modal-head">
+              <strong className="lg-with-icon">
+                <Icon name="gitCommit" size={16} />
+                <span>
+                  {t.hotUpdateModalTitle} (v{nextVersionNum})
+                </span>
+              </strong>
+              <button
+                type="button"
+                className="lg-icon-btn"
+                aria-label={t.closeBtn}
+                disabled={uploading}
+                onClick={closeHotUpdateModal}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+            <div className="lg-modal-body">
+              <p className="lg-hotupdate-note">{t.hotUpdateKeepUrlNote}</p>
+
+              {!hotUpdateFile ? (
+                <div
+                  className={`lg-dropzone lg-dropzone-compact ${hotUpdateDragging ? 'dragging' : ''}`}
+                  onDragOver={e => {
+                    e.preventDefault();
+                    setHotUpdateDragging(true);
+                  }}
+                  onDragLeave={() => setHotUpdateDragging(false)}
+                  onDrop={e => {
+                    e.preventDefault();
+                    setHotUpdateDragging(false);
+                    const f = e.dataTransfer.files?.[0];
+                    if (f) setHotUpdateFile(f);
+                  }}
+                  onClick={() => hotUpdateInputRef.current?.click()}
+                >
+                  <div className="lg-drop-icon lg-drop-icon-sm">
+                    <Icon name="uploadCloud" size={18} />
+                  </div>
+                  <div className="lg-drop-title">{t.hotUpdatePickFile}</div>
+                </div>
+              ) : (
+                <div className="lg-deploy-file-pill">
+                  <div className="lg-deploy-file-main">
+                    <div className="lg-deploy-file-icon">
+                      <Icon name="file" size={16} />
+                    </div>
+                    <div className="lg-deploy-file-info">
+                      <strong title={hotUpdateFile.name}>{hotUpdateFile.name}</strong>
+                      <span>{formatFileSize(hotUpdateFile.size)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="lg-btn-ghost lg-btn-xs"
+                    disabled={uploading}
+                    onClick={() => setHotUpdateFile(null)}
+                  >
+                    {t.deployRemoveFile}
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label className="lg-settings-label" htmlFor="lg-hu-title">
+                  {t.commitTitleLabel}
+                </label>
+                <input
+                  id="lg-hu-title"
+                  className="lg-settings-input"
+                  maxLength={72}
+                  placeholder={t.commitTitlePlaceholderUpdate}
+                  disabled={uploading}
+                  value={hotUpdateCommitTitle}
+                  onChange={e => setHotUpdateCommitTitle(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="lg-settings-label" htmlFor="lg-hu-changelog">
+                  {t.changelogLabel}
+                </label>
+                <textarea
+                  id="lg-hu-changelog"
+                  className="lg-settings-textarea"
+                  maxLength={500}
+                  rows={3}
+                  placeholder={t.changelogPlaceholder}
+                  disabled={uploading}
+                  value={hotUpdateChangelog}
+                  onChange={e => setHotUpdateChangelog(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="lg-modal-actions">
+              <button
+                type="button"
+                className="lg-btn-ghost"
+                disabled={uploading}
+                onClick={closeHotUpdateModal}
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="submit"
+                className="lg-btn-primary"
+                disabled={!hotUpdateFile || uploading}
+              >
+                {uploading ? t.uploading : t.hotUpdateSubmitBtn}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* ==================== Confirmation Modal ==================== */}
       {confirmDialog && activeProject && (
         <div className="lg-modal-layer" role="presentation">
@@ -4214,7 +4615,7 @@ export function App() {
                     ? t.deleteRuleBody
                     : confirmDialog.kind === 'regenerate'
                       ? t.regenerateBody
-                      : t.rollbackBody}
+                      : `${t.gitRevertExplain}（v${nextVersionNum}）。${t.rollbackBody}`}
               </p>
               {confirmDialog.kind === 'delete-project' && (
                 <input

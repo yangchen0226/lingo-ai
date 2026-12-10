@@ -509,11 +509,12 @@ async function directUploadRegression(base:string) {
   const verify=async(response:Response,status=200,code?:string)=>{const result=await response.json() as any;assert.strictEqual(response.status,status,JSON.stringify(result));if(code) assert.strictEqual(result.error,code);return result;};
   assert.strictEqual((await prepare({filename:'bad.txt'})).error,'INVALID_ARGUMENTS');
   assert.strictEqual((await prepare({sizeBytes:4*2**30})).error,'PACKAGE_TOO_LARGE');
-  const first=await prepare({shareToolbarEnabled:false,shareAiChatEnabled:false,sizeBytes:bytes.length});
+  const first=await prepare({commitTitle:'Ticket upload',shareToolbarEnabled:false,shareAiChatEnabled:false,sizeBytes:bytes.length});
   assert.match(first.uploadId,/^lup_[\w-]{43}$/); assert.strictEqual(first.uploadUrl,`${base}/api/mcp/upload`);
   const responses=await Promise.all([upload(first.uploadId),upload(first.uploadId)]);
   await verify(responses.find(response=>response.status===409)!,409,'UPLOAD_TICKET_USED');
   const created=await verify(responses.find(response=>response.status===200)!);
+  assert.deepStrictEqual([created.commitTitle,created.sourceChannel,created.parentVersionNum],['Ticket upload','mcp',null]);
   assert.strictEqual(created.entryFile.toLowerCase(),'index.html'); assert.strictEqual(created.ignoredCount,3);assert.strictEqual(created.skippedCount,7);
   assert.deepStrictEqual(new Set(created.skippedFiles.map((file:any)=>file.reason)),new Set(['blocked_dir','blocked_filename','hidden_path','blocked_extension','duplicate_path']));
   assert.deepStrictEqual([created.shareToolbarEnabled,created.shareAiChatEnabled],[false,false]);
@@ -741,6 +742,8 @@ async function runE2E() {
     const projectList = (await projectListRes.json()) as any;
     const projectSummary = projectList.projects.find((item: any) => item.id === project.id);
     assert.ok(projectSummary);
+    const realPageCount = new Set(project.panorama.nodes.filter((n: any) => n.kind !== 'ai_edge' && !String(n.id).startsWith('__')).map((n: any) => n.path)).size;
+    assert.deepStrictEqual([projectSummary.versionCount,projectSummary.pageCount,projectSummary.latestCommitTitle,projectSummary.latestSourceChannel,projectSummary.latestVersionAt],[1,realPageCount,'首次发布','web',project.versions[0].createdAt]);
     for (const item of [project, projectSummary]) {
       assert.strictEqual(item.shareToolbarEnabled, true);
       assert.strictEqual(item.shareAiChatEnabled, true);
@@ -874,6 +877,9 @@ async function runE2E() {
       Buffer.from(`<!DOCTYPE html><html><head><title>订单履约台 v2</title></head><body><h1>订单中心 v2 新版</h1></body></html>`)
     );
     const fd2 = new FormData();
+    zipV2.addFile('new.html',Buffer.from('<title>新增页</title>'));
+    fd2.append('commitTitle','订单改版');
+    fd2.append('changelog','发布订单改版\n更新页面导航');
     fd2.append('file', new Blob([zipV2.toBuffer()]), 'order-center-v2.zip');
     fd2.append('projectId', project.id);
 
@@ -885,8 +891,48 @@ async function runE2E() {
     assert.strictEqual(v2Res.status, 200);
     const v2Data = (await v2Res.json()) as any;
     assert.strictEqual(v2Data.project.currentVersion, 2);
+    assert.deepStrictEqual([v2Data.versionMeta.commitTitle,v2Data.versionMeta.changelog,v2Data.versionMeta.sourceChannel,v2Data.versionMeta.parentVersionNum],['订单改版','发布订单改版\n更新页面导航','web',1]);
+    const historyUrl = `${baseUrl}/api/projects/${project.id}/versions`;
+    const ownerHeaders = {Cookie:sessionCookie,'Content-Type':'application/json'};
+    const history = async (suffix:string) => {
+      const response = await fetch(`${historyUrl}/${suffix}`,{headers:ownerHeaders});
+      assert.strictEqual(response.headers.get('cache-control'),'private, no-store');
+      assert.strictEqual(response.status,200); return response.json() as Promise<any>;
+    };
+    const forward = (await history('2/diff')).diff;
+    const statuses = (items:any[]) => Object.fromEntries(items.map(item => [item.path,item.status]));
+    for (const items of [forward.files,forward.pages]) assert.deepStrictEqual(statuses(items),{'index.html':'modified','modal.html':'removed','new.html':'added'});
+    assert.deepStrictEqual(forward.summary,{pagesAdded:1,pagesModified:1,pagesRemoved:1,filesAdded:1,filesModified:1,filesRemoved:1,bytesDelta:zipV2.getEntries().reduce((total,file)=>total+file.getData().length,0)-zipV1.getEntries().reduce((total,file)=>total+file.getData().length,0),totalFiles:2});
+    assert.ok(forward.pages.every((page:any)=>page.requirementId && page.requirementTitle));
+    const historical = await history('1/panorama');
+    assert.deepStrictEqual([historical.versionNum,historical.entryFile,historical.domDigest],[1,project.entryFile,project.domDigest]);
+    const invalidVersion = await fetch(`${historyUrl}/2147483648/diff`,{headers:ownerHeaders});
+    assert.strictEqual(invalidVersion.status,400);
+    assert.deepStrictEqual(await invalidVersion.json(),{error:'INVALID_VERSION'});
+    const edit = await fetch(`${historyUrl}/2`,{method:'PATCH',headers:ownerHeaders,body:JSON.stringify({commitTitle:'修订标题',changelog:'修订说明\r\n第二行'})});
+    assert.strictEqual(edit.status,200);
+    assert.strictEqual(edit.headers.get('cache-control'),'private, no-store');
+    const edited = ((await edit.json()) as any).version;
+    assert.deepStrictEqual([edited.commitTitle,edited.changelog,edited.diffSummary],['修订标题','修订说明\n第二行',forward.summary]);
+    await wikiDb.run('UPDATE project_versions SET file_manifest_json=NULL,diff_json=NULL,manifest_sha256=NULL,parent_version_num=NULL WHERE project_id=? AND version_num=2',[project.id]);
+    const detail = await fetch(`${baseUrl}/api/projects/${project.id}`,{headers:ownerHeaders});
+    assert.strictEqual(((await detail.json()) as any).project.versions[0].diffSummary,null);
+    await wikiDb.run("INSERT INTO system_configs(config_key,value_text,value_type,updated_at) VALUES('site.maintenance_enabled','true','boolean',?)",[Date.now()]);
+    flushCache();
+    try {
+      assert.deepStrictEqual((await history('2/diff')).diff,forward);
+      assert.deepStrictEqual(await wikiDb.get('SELECT file_manifest_json,diff_json,manifest_sha256,parent_version_num FROM project_versions WHERE project_id=? AND version_num=2',[project.id]),{file_manifest_json:null,diff_json:null,manifest_sha256:null,parent_version_num:null});
+    } finally {
+      await wikiDb.run("DELETE FROM system_configs WHERE config_key='site.maintenance_enabled'"); flushCache();
+    }
+    assert.deepStrictEqual((await history('2/diff')).diff,forward);
+    const backfilled = await wikiDb.get('SELECT file_manifest_json,diff_json FROM project_versions WHERE project_id=? AND version_num=2',[project.id]);
+    assert.ok(backfilled?.file_manifest_json && backfilled.diff_json);
     assert.strictEqual(v2Data.project.slug, project.slug, 'Hot update must preserve permanent slug');
 
+    const badRollback = await fetch(`${baseUrl}/api/projects/${project.id}/rollback`,{method:'POST',headers:ownerHeaders,body:JSON.stringify({targetVersion:true})});
+    assert.strictEqual(badRollback.status,400);
+    assert.deepStrictEqual(await badRollback.json(),{error:'INVALID_VERSION'});
     const rbRes = await fetch(`${baseUrl}/api/projects/${project.id}/rollback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
@@ -894,8 +940,31 @@ async function runE2E() {
     });
     assert.strictEqual(rbRes.status, 200);
     const rbData = (await rbRes.json()) as any;
-    assert.strictEqual(rbData.project.currentVersion, 1);
-    console.log('  ✓ 6. Same-URL multi-version hot update (v2) & instant rollback (v1) verified');
+    const revert = rbData.project.versions[0];
+    assert.deepStrictEqual([rbData.project.currentVersion,rbData.rolledBackTo,rbData.newVersion,revert.sourceChannel,revert.parentVersionNum,revert.rollbackTargetVersion,revert.shortSha],[3,1,3,'rollback',2,1,project.versions[0].shortSha]);
+    const restored = await fetch(`${baseUrl}/s/${project.slug}/index.html`,{headers:{Cookie:visitorCookies}});
+    assert.strictEqual(restored.status,200); assert.match(await restored.text(),/订单履约台 v1/);
+    const reverse = (await history('3/diff')).diff;
+    assert.strictEqual(reverse.parentVersionNum,2);
+    for (const items of [reverse.pages,reverse.files]) assert.deepStrictEqual(statuses(items),{'index.html':'modified','new.html':'removed','modal.html':'added'});
+    assert.strictEqual(reverse.summary.bytesDelta,-forward.summary.bytesDelta);
+    const originalParent = await wikiDb.get('SELECT file_manifest_json,dom_digest_json FROM project_versions WHERE project_id=? AND version_num=2',[project.id]);
+    const currentDigest = await wikiDb.get('SELECT dom_digest_json FROM project_versions WHERE project_id=? AND version_num=3',[project.id]);
+    try {
+      await wikiDb.run('UPDATE project_versions SET diff_json=NULL,file_manifest_json=NULL,manifest_sha256=NULL WHERE project_id=? AND version_num=3',[project.id]);
+      for (const incomplete of [null,JSON.stringify({entries:[],truncated:true,totalCount:2001})]) {
+        await wikiDb.run('UPDATE project_versions SET is_purged=TRUE,file_manifest_json=?,dom_digest_json=? WHERE project_id=? AND version_num=2',[incomplete,currentDigest!.dom_digest_json,project.id]);
+        const unavailable = (await history('3/diff')).diff;
+        assert.deepStrictEqual([unavailable.purged,unavailable.baselineUnavailable,unavailable.files,unavailable.pages,unavailable.summary.filesAdded],[false,true,[],[],0]);
+        const saved = await wikiDb.get('SELECT file_manifest_json,manifest_sha256,diff_json FROM project_versions WHERE project_id=? AND version_num=3',[project.id]);
+        assert.ok(saved?.file_manifest_json && saved.manifest_sha256 && saved.diff_json === null);
+      }
+    } finally {
+      await wikiDb.run('UPDATE project_versions SET is_purged=FALSE,file_manifest_json=?,dom_digest_json=? WHERE project_id=? AND version_num=2',[originalParent!.file_manifest_json,originalParent!.dom_digest_json,project.id]);
+    }
+    assert.deepStrictEqual((await history('3/diff')).diff,reverse);
+    (await import('./rateLimit')).resetRateLimits();
+    console.log('  ✓ 6. Timeline publish, metadata edit, historical panorama, lazy backfill and revert commit verified');
 
     // 7. External review pin -> AI triage -> owner inbox push -> sync into PRD,
     //    plus visitor-side AI review Q&A on prototype & PRD logic.
@@ -2714,6 +2783,7 @@ async function verifyPanoramaLayouts(base:string, adminHeaders:Record<string,str
   const reset = {cardOffsets:{}};
   assert.strictEqual((await patch(reset,json)).status,401);
   assert.strictEqual((await patch(reset,{...json,Authorization:`Bearer ${signAuthToken(other)}`})).status,404);
+  assert.strictEqual((await fetch(`${projectUrl}/versions/1`,{method:'PATCH',headers:{...json,Authorization:`Bearer ${signAuthToken(other)}`},body:JSON.stringify({commitTitle:'Denied'})})).status,404);
   assert.strictEqual((await checked(await patch(reset,{...json,Authorization:`Bearer ${pat}`}),403)).error,'PAT_PATH_FORBIDDEN');
   assert.strictEqual((await patch(reset,{...json,Authorization:`Bearer ${key}`})).status,401);
   assert.strictEqual((await checked(await patch(reset,{...headers,Origin:'https://preview.example','Sec-Fetch-Site':'same-site'}),403)).error,'CSRF_ORIGIN_DENIED');
@@ -2887,7 +2957,9 @@ async function verifyRemoteMcp(base:string, adminId:string) {
   await db.run("UPDATE user_api_tokens SET scopes='mcp:read,mcp:write' WHERE id=?",[tokenInfo.id]);
   const html='<html><title>Original</title><button>Save</button></html>';
   const push = (args:unknown,error?:string) => tool('push_prototype',args,error);
-  const initial = await push({html,name:'原型集',shareToolbarEnabled:false,shareAiChatEnabled:false});
+  const initial = await push({html,name:'原型集',commitTitle:'MCP 首发',shareToolbarEnabled:false,shareAiChatEnabled:false});
+  assert.deepStrictEqual([initial.commitTitle,initial.sourceChannel,initial.parentVersionNum,initial.diffSummary.pagesAdded],['MCP 首发','mcp',null,1]);
+  assert.match(initial.shortSha,/^[0-9a-f]{7}$/);
   assert.strictEqual(initial.name,'原型集'); assert.strictEqual(initial.version,1); assert.strictEqual(initial.isNewProject,true);
   const projectId = initial.projectId, slug = initial.slug;
   for (const item of [initial,await tool('get_project',{slug}),(await tool('list_projects',{})).projects[0]]) {

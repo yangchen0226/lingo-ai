@@ -9,6 +9,7 @@ import { checkDiskFreeze, getUserEffectiveQuota, EffectiveQuota } from './quotaS
 import { ensurePanorama, sanitizeCardOffsets } from './requirements';
 import { regeneratePrdPreservingManual,savePrd } from './prdStore';
 import { extractAndAnalyzeFile, extractAndAnalyzeUpload, skipReport, SkipReport } from './zipEngine';
+import { buildFileManifest, checkedStorageDir, completeEntries, computeVersionDiff, FileManifestEntry, serializeManifest, snapshot, SourceChannel, walkVersionFiles } from './versionDiff';
 
 export interface PublishInput {
   user?: AuthUser | null;
@@ -18,12 +19,32 @@ export interface PublishInput {
   shareToolbarEnabled?: boolean;
   shareAiChatEnabled?: boolean;
   changelog?: string;
+  commitTitle?: string;
+  sourceChannel?: SourceChannel;
   preferredName?: string;
 }
 export type PublishOutcome = {requiresAuth: true; stagingToken: string; summary: Record<string, unknown>} |
-  ({requiresAuth: false; project: Record<string, any>; version: number; finalizePrd: () => Promise<number>} & SkipReport);
+  ({requiresAuth: false; project: Record<string, any>; version: number; versionMeta: VersionMeta; finalizePrd: () => Promise<number>} & SkipReport);
 export class PublishError extends Error {
   constructor(code: string, readonly detail: string) { super(code); }
+}
+
+type VersionMeta = Awaited<ReturnType<typeof recordCommit>>;
+type CommitManifest = {allEntries:FileManifestEntry[]; manifestSha256:string};
+async function recordCommit(session: DbSession, projectId: string, versionNum: number, parent: number | null, manifest:CommitManifest, input: Pick<PublishInput,'sourceChannel'|'changelog'|'commitTitle'>) {
+  const row = (await session.get('SELECT * FROM project_versions WHERE project_id=? AND version_num=?',[projectId,versionNum]))!;
+  const baseline = parent === null ? null : await session.get('SELECT version_num,entry_file,panorama_json,dom_digest_json,file_manifest_json FROM project_versions WHERE project_id=? AND version_num=?',[projectId,parent]);
+  const diff = computeVersionDiff({...snapshot(row),parentVersionNum:parent,fileManifestJson:manifest.allEntries,manifestSha256:manifest.manifestSha256},baseline ? snapshot(baseline) : undefined);
+  const body = input.changelog?.replace(/\r\n?/g,'\n').trim().slice(0,500);
+  const {pagesAdded,pagesModified,pagesRemoved,filesAdded,filesModified,filesRemoved} = diff.summary;
+  const descriptions = (values:number[],units:string[]) => values.map((count,index) => count ? `${['+','~','-'][index]}${count} ${units[index]}` : '').filter(Boolean).join(' · ');
+  const changes = descriptions([pagesAdded,pagesModified,pagesRemoved],['新增页','修改页','移除页']) || descriptions([filesAdded,filesModified,filesRemoved],['新增文件','修改文件','移除文件']);
+  const commitTitle = input.commitTitle?.trim().slice(0,200) || body?.split(/\r?\n/)[0].trim().slice(0,120) || (versionNum === 1 ? '首次发布' : changes ? `更新原型：${changes}` : `热更新 v${versionNum} (${row.original_filename})`.slice(0,200));
+  const changelog = body || (versionNum === 1 ? 'Initial prototype release (v1)' : `Hot update v${versionNum} (${row.original_filename})`);
+  const sourceChannel = input.sourceChannel ?? 'web';
+  const skipPersistDiff = Boolean(diff.purged || diff.baselineUnavailable);
+  await session.run('UPDATE project_versions SET commit_title=?,changelog=?,source_channel=?,parent_version_num=?,file_manifest_json=?,manifest_sha256=?,diff_json=? WHERE id=?',[commitTitle,changelog,sourceChannel,parent,serializeManifest(manifest.allEntries),manifest.manifestSha256,skipPersistDiff ? null : JSON.stringify(diff),row.id]);
+  return {versionNum,parentVersionNum:parent,shortSha:diff.shortSha,commitTitle,changelog,sourceChannel,diffSummary:skipPersistDiff ? null : diff.summary};
 }
 
 function deriveProjectName(filename: string, fallbackTitle?: string): string {
@@ -94,7 +115,13 @@ async function prepareStagingClaim(
   const projectId = crypto.randomUUID();
   const finalDir = path.join(CONFIG.STORAGE_DIR, projectId, 'v1');
   let movedFrom = '';
+  let versionMeta!: VersionMeta;
   const promptVersion=await getConfigValue<string>('ai.prompt_version');
+  const candidate = await db.get('SELECT storage_dir,expires_at FROM upload_stagings WHERE id=? AND claimed_by IS NULL',[stagingToken]);
+  if (!candidate || candidate.expires_at < Date.now()) return null;
+  let manifest: CommitManifest;
+  try { manifest = await buildFileManifest(candidate.storage_dir); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   try {
   await db.transaction(async session => {
   if (db.engine === 'postgres') await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[user.id]);
@@ -102,7 +129,7 @@ async function prepareStagingClaim(
     `SELECT * FROM upload_stagings WHERE id = ? AND claimed_by IS NULL`,
     [stagingToken]
   );
-  if (!staging) return null;
+  if (!staging || staging.storage_dir !== candidate.storage_dir) return null;
   if (staging.expires_at < Date.now() || !fs.existsSync(staging.storage_dir)) {
     return null;
   }
@@ -118,7 +145,8 @@ async function prepareStagingClaim(
   const domDigest = JSON.parse(staging.dom_digest_json);
   const metadataSource = parseStoredJson(staging.panorama_json);
   const metadata = ensurePanorama(metadataSource?.panorama ?? metadataSource, staging.entry_file || 'index.html');
-  const projectName = preferredName?.trim().slice(0,60) || deriveProjectName(staging.original_filename, domDigest[0]?.title);
+  const storedPreferredName = typeof metadataSource?.preferredName === 'string' ? metadataSource.preferredName.trim().slice(0,60) : '';
+  const projectName = preferredName?.trim().slice(0,60) || storedPreferredName || deriveProjectName(staging.original_filename, domDigest[0]?.title);
   const slug = await generateUniqueSlug(session, staging.original_filename);
   const passcode = String(crypto.randomInt(1000,10000));
   const identityTag = user.email ? maskEmail(user.email) : maskPhone(user.phone);
@@ -176,6 +204,7 @@ async function prepareStagingClaim(
   const scanDetail = Array.isArray(metadataSource?.scanDetail)
     ? metadataSource.scanDetail.filter((item: unknown) => item !== 'requirements_truncated')
     : [];
+  versionMeta = await recordCommit(session,projectId,1,null,manifest,{...metadataSource?.commit,changelog:changelog ?? metadataSource?.commit?.changelog});
   await session.run('UPDATE project_versions SET skipped_json=? WHERE project_id=? AND version_num=1',[JSON.stringify(skipReport(metadataSource)),projectId]);
   await saveScan(session,projectId,1,staging.content_sha256,staging.scan_status || 'unknown',scanDetail, metadataSource?.riskScore ?? 0);
   await savePrd(session,projectId,1,`${projectName} · PRD`,{rules:[],markdownZh:'',markdownEn:'',generatedBy:'pending',tokenCost:0},promptVersion);
@@ -190,7 +219,7 @@ async function prepareStagingClaim(
   if (!movedFrom) return null;
   const project = await db.get('SELECT * FROM projects WHERE id=?',[projectId]);
   const finalizePrd = () => regeneratePrdPreservingManual(db,project!,1);
-  return {project:project!,finalizePrd};
+  return {project:project!,finalizePrd,versionMeta};
 }
 
 export async function publishPrototypeBuffer(input: PublishInput): Promise<PublishOutcome> {
@@ -228,7 +257,7 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
         info.entryFile,
         info.fileCount,
         info.totalBytes,
-        JSON.stringify({...skipReport(info),panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore,shareToolbarEnabled:input.shareToolbarEnabled,shareAiChatEnabled:input.shareAiChatEnabled}),
+        JSON.stringify({...skipReport(info),commit:{commitTitle:input.commitTitle,changelog,sourceChannel:input.sourceChannel},...(preferredName?.trim() ? {preferredName:preferredName.trim().slice(0,60)} : {}),panorama:info.panorama,scanDetail:info.scanDetail,riskScore:info.riskScore,shareToolbarEnabled:input.shareToolbarEnabled,shareAiChatEnabled:input.shareAiChatEnabled}),
         JSON.stringify(info.domDigest),
         now + CONFIG.STAGING_TTL_MS,
         now,bytes,info.archiveSha256,info.scanStatus
@@ -255,7 +284,7 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
       summary: {
         ...skipReport(info),
         filename: originalFilename,
-        title: deriveProjectName(originalFilename, info.domDigest[0]?.title),
+        title: preferredName?.trim().slice(0,60) || deriveProjectName(originalFilename, info.domDigest[0]?.title),
         entryFile: info.entryFile,
         fileCount: info.fileCount,
         sizeBytes: info.totalBytes,
@@ -275,9 +304,11 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
       throw new PublishError('PROJECT_NOT_FOUND','未找到目标项目');
     }
     let nextVer = 0;
+    let versionMeta!: VersionMeta;
     const verDir = path.join(CONFIG.STORAGE_DIR, existing.id, `version-${crypto.randomUUID()}`);
     const info = await extract(verDir);
     try {
+    const manifest = await buildFileManifest(verDir);
     await db.transaction(async session => {
     if (db.engine === 'postgres') await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[user!.id]);
     const active = await session.get(`SELECT id,current_version FROM projects WHERE id=? AND status='active' AND deleted_at IS NULL${db.engine === 'postgres' ? ' FOR UPDATE' : ''}`,[existing.id]);
@@ -318,6 +349,7 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
     );
 
     await session.run('UPDATE project_versions SET skipped_json=? WHERE project_id=? AND version_num=?',[JSON.stringify(skipReport(info)),existing.id,nextVer]);
+    versionMeta = await recordCommit(session,existing.id,nextVer,active.current_version,manifest,input);
     await saveScan(session,existing.id,nextVer,info.archiveSha256,info.scanStatus,info.scanDetail,info.riskScore);
     await session.run(`UPDATE projects SET current_version = ?, updated_at = ?, share_toolbar_enabled = COALESCE(?, share_toolbar_enabled), share_ai_chat_enabled = COALESCE(?, share_ai_chat_enabled) WHERE id = ?`, [
       nextVer,
@@ -332,7 +364,62 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
     const finalizePrd = () => regeneratePrdPreservingManual(db,existing,nextVer);
 
     const updatedRow = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [existing.id]);
-    return { requiresAuth:false, project:updatedRow, version:nextVer, finalizePrd,...skipReport(info) };
+    return { requiresAuth:false, project:updatedRow, version:nextVer, versionMeta, finalizePrd,...skipReport(info) };
   }
 
+}
+
+export async function revertVersion(db: DbAdapter, userId: string, projectId: string, targetVersion: number, commitTitle?: string, changelog?: string) {
+  if ((await checkDiskFreeze()).frozen) throw new Error('DISK_FROZEN');
+  const quota = await getUserEffectiveQuota(userId);
+  const projectQuery = `SELECT id,current_version FROM projects WHERE id=? AND owner_id=? AND status='active' AND deleted_at IS NULL`;
+  const targetQuery = 'SELECT * FROM project_versions WHERE project_id=? AND version_num=? AND is_purged=FALSE';
+  const initial = await db.get(projectQuery,[projectId,userId]);
+  if (!initial) throw new Error('PROJECT_NOT_FOUND');
+  if (initial.current_version === targetVersion) throw new Error('ALREADY_CURRENT_VERSION');
+  const source = await db.get(targetQuery,[projectId,targetVersion]);
+  if (!source) throw new Error('VERSION_NOT_FOUND');
+  const projectDir = await checkedStorageDir(path.join(CONFIG.STORAGE_DIR,projectId));
+  const sourceDir = await checkedStorageDir(source.storage_dir).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error.message === 'INVALID_STORAGE_DIR') throw new Error('VERSION_NOT_FOUND');
+    throw error;
+  });
+  if (!sourceDir.startsWith(projectDir + path.sep)) throw new Error('VERSION_NOT_FOUND');
+  const entries = completeEntries(source.file_manifest_json);
+  const targetManifest = entries && source.manifest_sha256 ? {allEntries:entries,manifestSha256:source.manifest_sha256} : await buildFileManifest(sourceDir);
+  const dir = path.join(projectDir,`version-${crypto.randomUUID()}`);
+  let createdDir: string | undefined;
+  try {
+    await fs.promises.mkdir(dir);
+    createdDir = dir;
+    await walkVersionFiles(sourceDir,async (name,original) => {
+      const destination = path.join(dir,name);
+      await fs.promises.mkdir(path.dirname(destination),{recursive:true});
+      await fs.promises.link(original,destination).catch(() => fs.promises.copyFile(original,destination,fs.constants.COPYFILE_EXCL));
+    });
+    return await db.transaction(async session => {
+      const lock = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+      if (lock) await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[userId]);
+      const project = await session.get(projectQuery + lock,[projectId,userId]);
+      if (!project) throw new Error('PROJECT_NOT_FOUND');
+      if (targetVersion === project.current_version) throw new Error('ALREADY_CURRENT_VERSION');
+      const target = await session.get(targetQuery + lock,[projectId,targetVersion]);
+      if (!target || target.id !== source.id || target.storage_dir !== source.storage_dir) throw new Error('VERSION_NOT_FOUND');
+      const count = await session.get('SELECT MAX(version_num) AS latest,COUNT(CASE WHEN is_purged=FALSE THEN 1 END) AS kept FROM project_versions WHERE project_id=?',[projectId]);
+      if (Number(count?.kept) >= quota.maxVersionsPerProject) throw new Error('VERSION_QUOTA_EXCEEDED');
+      await checkStorage(session,userId,quota,Number(target.size_bytes));
+      const versionNum = Number(count?.latest) + 1, now = Date.now();
+      await session.run(`INSERT INTO project_versions(id,project_id,version_num,storage_dir,created_at,rollback_target_version,
+        entry_file,original_filename,file_count,size_bytes,panorama_json,dom_digest_json,file_manifest_json,manifest_sha256,archive_sha256,scan_status,scan_detail,skipped_json)
+        SELECT ?,project_id,?,?,?, ?,entry_file,original_filename,file_count,size_bytes,panorama_json,dom_digest_json,file_manifest_json,manifest_sha256,archive_sha256,scan_status,scan_detail,skipped_json
+        FROM project_versions WHERE id=?`,[crypto.randomUUID(),versionNum,dir,now,targetVersion,target.id]);
+      await recordCommit(session,projectId,versionNum,project.current_version,targetManifest,{sourceChannel:'rollback',commitTitle:commitTitle?.trim() || `回滚至 v${targetVersion}`,
+        changelog:changelog?.trim() || `恢复 v${targetVersion} 的原型内容（原提交：${target.commit_title || target.changelog || target.original_filename}）`});
+      await session.run('UPDATE projects SET current_version=?,updated_at=?,total_storage_bytes=(SELECT SUM(size_bytes) FROM project_versions WHERE project_id=? AND is_purged=FALSE) WHERE id=?',[versionNum,now,projectId,projectId]);
+      return versionNum;
+    });
+  } catch (error) {
+    if (createdDir) await fs.promises.rm(createdDir,{recursive:true,force:true}).catch(() => {});
+    throw error;
+  }
 }

@@ -1042,10 +1042,10 @@ export function PanoramaGraph({
 
       const { minX: bMinX, minY: bMinY, width: bw, height: bh } = viewBoundsRef.current;
       const isCompact = vw < 640;
-      const pad = isCompact ? 12 : 20;
-      const topPad = Math.max(44, (hudRef.current?.offsetHeight ?? 36) + 16);
+      const pad = isCompact ? 14 : 24;
+      const bottomPad = Math.max(56, (hudRef.current?.offsetHeight ?? 40) + 24);
       const usableW = Math.max(120, vw - pad * 2);
-      const usableH = Math.max(120, vh - topPad - pad);
+      const usableH = Math.max(120, vh - pad - bottomPad);
 
       const fitX = usableW / Math.max(bw, 1);
       const fitY = usableH / Math.max(bh, 1);
@@ -1057,9 +1057,9 @@ export function PanoramaGraph({
       const nextX =
         (scaledW <= vw ? Math.round((vw - scaledW) / 2) : pad) - Math.round(bMinX * nextScale);
       const nextY =
-        (scaledH <= vh - topPad
-          ? Math.round(topPad + (vh - topPad - scaledH) / 2)
-          : topPad) - Math.round(bMinY * nextScale);
+        (scaledH <= vh - bottomPad - pad
+          ? Math.round(pad + (vh - bottomPad - pad - scaledH) / 2)
+          : pad) - Math.round(bMinY * nextScale);
 
       if (resetInteraction) {
         userInteractedRef.current = false;
@@ -1114,7 +1114,7 @@ export function PanoramaGraph({
 
       const isCompact = vw < 640;
       const pad = isCompact ? 14 : 26;
-      const topPad = Math.max(44, (hudRef.current?.offsetHeight ?? 36) + 16);
+      const bottomPad = Math.max(56, (hudRef.current?.offsetHeight ?? 40) + 24);
       const boxMargin = 20;
 
       const boxX = bMinX < PAD_X ? bMinX - boxMargin : Math.max(0, bMinX - boxMargin);
@@ -1123,13 +1123,13 @@ export function PanoramaGraph({
       const boxH = bMaxY - bMinY + boxMargin * 2;
 
       const usableW = Math.max(120, vw - pad * 2);
-      const usableH = Math.max(120, vh - topPad - pad);
+      const usableH = Math.max(120, vh - pad - bottomPad);
       const rawFit = Math.min(1, usableW / Math.max(boxW, 1), usableH / Math.max(boxH, 1));
       const nextScale = clamp(rawFit, MIN_SCALE, 1);
 
       const nextX = Math.round((vw - boxW * nextScale) / 2 - boxX * nextScale);
       const nextY = Math.round(
-        topPad + (vh - topPad - boxH * nextScale) / 2 - boxY * nextScale
+        pad + (vh - pad - bottomPad - boxH * nextScale) / 2 - boxY * nextScale
       );
 
       userInteractedRef.current = true;
@@ -2200,48 +2200,39 @@ export function PanoramaGraph({
         onPointerCancel={handlePointerUpOrCancel}
       >
         <div ref={hudRef} className="lg-flow-hud">
-          <div className="lg-flow-hud-left">
-            <span className="lg-flow-hud-summary">
-              {layout.bands.length} {t.flowReqs} · {layout.nodeCount} {t.flowPages} ·{' '}
-              {layout.flowEdgeCount} {t.flowLinks}
+          {layout.orphans.length > 0 && (
+            <span className="lg-flow-orphan-pill" title={t.flowOrphanTitle}>
+              {layout.orphans.length} {t.flowOrphan}
             </span>
-            {activeFilterReqId && (
-              <button
-                type="button"
-                className="lg-flow-hud-btn"
-                onPointerDown={ev => ev.stopPropagation()}
-                onClick={handleShowAll}
-              >
-                {t.flowViewAll}
-              </button>
-            )}
-            {(hasCardOffsets || hasSavedViewport) && (
-              <button
-                type="button"
-                className="lg-flow-hud-btn lg-flow-reset-btn"
-                onPointerDown={ev => ev.stopPropagation()}
-                onClick={handleResetLayout}
-              >
-                <Icon name="refresh" size={11} />
-                <span>{t.flowResetLayout}</span>
-              </button>
-            )}
-            <span className="lg-flow-hint lg-flow-hint-desktop">
-              {t.flowDragHint}
-            </span>
-            <span className="lg-flow-hint lg-flow-hint-touch">{t.flowTouchHint}</span>
-            {layout.orphans.length > 0 && (
-              <span className="lg-flow-orphan-pill">
-                {layout.orphans.length} {t.flowOrphan}
-              </span>
-            )}
-          </div>
-
+          )}
+          {activeFilterReqId && (
+            <button
+              type="button"
+              className="lg-flow-hud-btn"
+              onPointerDown={ev => ev.stopPropagation()}
+              onClick={handleShowAll}
+            >
+              {t.flowViewAll}
+            </button>
+          )}
           <div
             className="lg-flow-zoom-bar lg-flow-hud-right"
             role="group"
             aria-label={t.flowZoomAria}
           >
+            {(hasCardOffsets || hasSavedViewport) && (
+              <>
+                <button
+                  type="button"
+                  className="lg-flow-zoom-fit lg-flow-reset-inline"
+                  onPointerDown={ev => ev.stopPropagation()}
+                  onClick={handleResetLayout}
+                >
+                  {t.flowResetLayout}
+                </button>
+                <span className="lg-flow-zoom-sep" aria-hidden="true" />
+              </>
+            )}
             <button
               type="button"
               className="lg-flow-zoom-btn"
@@ -2261,6 +2252,7 @@ export function PanoramaGraph({
             >
               +
             </button>
+            <span className="lg-flow-zoom-sep" aria-hidden="true" />
             <button
               type="button"
               className="lg-flow-zoom-fit"

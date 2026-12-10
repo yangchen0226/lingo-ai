@@ -7,6 +7,7 @@ import {
   lazyWithChunkRecovery
 } from './chunkRecovery';
 import './styles.css';
+import './projects-git.css';
 
 installChunkErrorRecovery();
 
