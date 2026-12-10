@@ -13,6 +13,8 @@ RUN npm run build
 
 # Stage 2: Slim Production Runtime
 FROM node:20-alpine AS runner
+ARG LINGO_EDITION=
+ENV LINGO_EDITION=${LINGO_EDITION}
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3100

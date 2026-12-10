@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { editionMeta, getCloud } from '../edition';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -567,7 +568,7 @@ async function handleIncomingPackage(
 
 apiRouter.get('/meta', (_req,res) => {
   const isolatedPreview = isIsolatedPreviewOrigin();
-  res.set('Cache-Control','no-store').json({appOrigin:httpOrigin(CONFIG.APP_ORIGIN),previewOrigin:isolatedPreview ? httpOrigin(CONFIG.PREVIEW_ORIGIN) : '',isolatedPreview});
+  res.set('Cache-Control','no-store').json({...editionMeta(), appOrigin:httpOrigin(CONFIG.APP_ORIGIN),previewOrigin:isolatedPreview ? httpOrigin(CONFIG.PREVIEW_ORIGIN) : '',isolatedPreview});
 });
 
 apiRouter.get('/health', async (_req, res) => {
@@ -1804,6 +1805,7 @@ apiRouter.get('/notices',async (req:AuthedRequest,res) => {
 });
 
 // Unified JSON 404 for unknown API routes (never falls through to SPA HTML).
-apiRouter.use((_req, res) => {
+apiRouter.use((req, res, next) => {
+  if (/^\/cloud(?:\/|$)/i.test(req.path) && getCloud()?.registerApi) return next();
   res.status(404).json({ error: 'API_NOT_FOUND', message: '接口不存在 / Endpoint not found' });
 });

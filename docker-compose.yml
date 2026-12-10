@@ -24,6 +24,7 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      LINGO_EDITION: ${LINGO_EDITION:-}
       PORT: 3100
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       APP_ORIGIN: ${APP_ORIGIN:-}

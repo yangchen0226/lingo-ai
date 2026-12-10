@@ -3793,7 +3793,13 @@ async function verifyIsolatedPreview(base: string, adminHeaders: Record<string,s
   const counts = () => db.get('SELECT total_views,(SELECT COUNT(*) FROM visit_logs WHERE project_id=?) AS visits FROM projects WHERE id=?',[project.id,project.id]);
   try {
     Object.assign(CONFIG,{IS_PROD:false,APP_ORIGIN:appOrigin,PREVIEW_ORIGIN:previewOrigin,ADMIN_ORIGIN:appOrigin});
-    assert.deepStrictEqual(JSON.parse((await request(appHost,'/api/meta')).text),{appOrigin,previewOrigin:'',isolatedPreview:false});
+    const devMeta = JSON.parse((await request(appHost,'/api/meta')).text);
+    assert.strictEqual(devMeta.appOrigin,appOrigin);
+    assert.strictEqual(devMeta.previewOrigin,'');
+    assert.strictEqual(devMeta.isolatedPreview,false);
+    assert.ok(devMeta.edition === 'community' || devMeta.edition === 'cloud');
+    assert.strictEqual(devMeta.capabilities?.hosting,true);
+    assert.strictEqual(devMeta.capabilities?.adminConsole,true);
     for (const name of ['super-bear-entry.js','workbench-dashboard.css','workbench-report-bear.png','hero-2x.png','asset-user01.js','index-Ab12Cd34.js']) {
       const asset = await request(appHost,mount+name);
       assert.strictEqual(asset.status,200);
@@ -3819,7 +3825,13 @@ async function verifyIsolatedPreview(base: string, adminHeaders: Record<string,s
     assert.strictEqual(isIsolatedPreviewOrigin(),true);
     const meta = await request(appHost,'/api/meta');
     assert.strictEqual(meta.headers['cache-control'],'no-store');
-    assert.deepStrictEqual(JSON.parse(meta.text),{appOrigin,previewOrigin,isolatedPreview:true});
+    const prodMeta = JSON.parse(meta.text);
+    assert.strictEqual(prodMeta.appOrigin,appOrigin);
+    assert.strictEqual(prodMeta.previewOrigin,previewOrigin);
+    assert.strictEqual(prodMeta.isolatedPreview,true);
+    assert.ok(prodMeta.edition === 'community' || prodMeta.edition === 'cloud');
+    assert.strictEqual(prodMeta.capabilities?.hosting,true);
+    assert.strictEqual(prodMeta.capabilities?.previewDomains,true);
     assert.strictEqual((await request(previewHost,'/index.html')).status,404);
     assert.strictEqual((await request('PREVIEW.EXAMPLE:443','/api/meta')).status,404);
     for (const host of ['preview.example.','PREVIEW.EXAMPLE.:443']) {
@@ -3833,7 +3845,7 @@ async function verifyIsolatedPreview(base: string, adminHeaders: Record<string,s
         assert.strictEqual(asset.status,200,name);
       }
     }
-    for (const route of ['/','/admin','/api/projects','/api/auth/me','/api/admin/v1/auth/me','/api/meta','/skill.md','/mcp','/mcp-guide','/workspace-only.js']) {
+    for (const route of ['/','/admin','/api/projects','/api/auth/me','/api/admin/v1/auth/me','/api/cloud/v1/health','/api/meta','/skill.md','/mcp','/mcp-guide','/workspace-only.js']) {
       const denied = await request(previewHost,route,'GET',{Referer:`${previewOrigin}${mount}index.html`});
       assert.strictEqual(denied.status,404,route);
       assert.strictEqual(denied.headers['cache-control'],'no-store');

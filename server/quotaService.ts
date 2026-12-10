@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { getCloud } from './edition';
 import { CONFIG } from './config';
 import { getConfigValue, listConfigsWithMeta, onConfigChange } from './configService';
 import { getDb } from './db';
@@ -55,7 +56,10 @@ export async function getUserEffectiveQuota(userId: string): Promise<EffectiveQu
     entry = { until: Date.now() + 5000, quota: loadQuota(userId) };
     cache.set(userId, entry);
   }
-  try { return { ...await entry.quota }; }
+  try {
+    const quota = { ...await entry.quota };
+    return getCloud()?.quota?.(quota, userId) ?? quota;
+  }
   catch (error) { if (cache.get(userId) === entry) cache.delete(userId); throw error; }
 }
 

@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://lingo.newpm.ai"><strong>Live Demo</strong></a> ·
   <a href="https://lingo.newpm.ai/mcp-guide"><strong>MCP & Skill Guide</strong></a> ·
+  <a href="./docs/OPEN_CORE_GOVERNANCE.md"><strong>Open-Core Governance</strong></a> ·
   <a href="./README.md"><strong>中文 README</strong></a> ·
   <a href="./SECURITY.md"><strong>Security Policy</strong></a>
 </p>
@@ -18,6 +19,24 @@
   <img alt="MCP Streamable HTTP" src="https://img.shields.io/badge/MCP-Streamable%20HTTP-0F172A.svg" />
   <img alt="E2E Suites" src="https://img.shields.io/badge/E2E%20Suites-32%20Passing-10B981.svg" />
 </p>
+
+---
+
+## Editions: Community (MIT) vs Lingo Cloud
+
+Lingo AI follows a transparent **Open-Core** model: the public Community release (`yangchen0226/lingo-ai`) is 100% **MIT-licensed** with the entire v1.0 baseline permanently open-source, while **[Lingo Cloud](https://lingo.newpm.ai)** delivers a managed experience with hosted AI compute, managed preview domain operations, and enterprise governance (private cloud extensions live in a separate private repository and never alter the MIT license of the Community release).
+
+| Capability | Community Edition (Self-Hosted · MIT) | Lingo Cloud (`lingo.newpm.ai`) |
+| :--- | :--- | :--- |
+| **License** | Public Community release is 100% MIT License (commercial use, self-hosting, modification) | Managed SaaS (private cloud extensions; Community core remains MIT) |
+| **Core Hosting / Panorama / Living PRD / Remote MCP / Admin v1** | ✅ Permanently open-source (8-tool MCP, `lgs_` source pull, passcode & watermark, `/admin` v1) | ✅ Included in full with continuous core upgrades |
+| **AI Compute & Multi-Model Engine** | Bring Your Own OpenAI-compatible API Key (BYOK), or deterministic local rule engine | ✅ Managed hosted AI compute out of the box, with evolving failover routing and quota metering |
+| **Storage & Quotas** | Self-managed disk storage and configurable baseline quota tiers | ✅ Managed cloud storage, higher tiered quotas, and evolving usage/cost governance |
+| **Isolated Preview Domain Ops** | Self-configured isolated `PREVIEW_ORIGIN`, TLS certs, and reverse proxy | ✅ Managed cookieless preview domain & TLS operations, expanding to multi-domain fleet ops |
+| **Branding & White-Label** | Full self-hosted autonomy (no forced code lock) | ✅ Plan-based brand badge & white-label policies, plus evolving moderation and audit workflows |
+| **Team Workspaces / SSO / Billing** | Single-instance accounts and baseline RBAC | 🗓️ Team workspaces, enterprise SSO (OIDC / SAML), and self-serve billing (Cloud roadmap) |
+
+**Why teams choose [Lingo Cloud (`https://lingo.newpm.ai`)](https://lingo.newpm.ai):** Skip provisioning servers, isolated preview TLS domains, and LLM API keys — get instant 3-second publishing, managed AI reviews, and reliable external sharing out of the box. Need full on-prem control? Follow the Quick Start below to self-host in minutes. See [Open-Core Governance](./docs/OPEN_CORE_GOVERNANCE.md) for the complete 21-key capability matrix and commitments.
 
 ---
 

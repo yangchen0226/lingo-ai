@@ -29,6 +29,7 @@ import { ReviewSpotlight } from './ReviewSpotlight';
 import { McpConnectModal } from './McpConnectModal';
 import { McpSkillPage } from './McpSkillPage';
 import { SourcePullModal } from './SourcePullModal';
+import { editionInfo, hasCapability, loadCloudExtensions, setEditionInfo } from './edition';
 
 function ProjectTreeTriggerIcon() {
   return (
@@ -803,10 +804,17 @@ export function App() {
         const normalizedAppOrigin =
           typeof meta?.appOrigin === 'string' ? meta.appOrigin.replace(/\/$/, '') : '';
         const isolatedPreview = meta?.isolatedPreview === true && Boolean(normalizedPreviewOrigin);
+        setEditionInfo({
+          edition: meta?.edition,
+          capabilities: meta?.capabilities
+        });
         setSiteMeta({
           appOrigin: normalizedAppOrigin,
           previewOrigin: isolatedPreview ? normalizedPreviewOrigin : '',
-          isolatedPreview
+          isolatedPreview,
+          ...(meta?.edition ? { edition: meta.edition } : {}),
+          ...(meta?.capabilities ? { capabilities: meta.capabilities } : {}),
+          ...(meta?.cloud ? { cloud: meta.cloud } : {})
         });
         setSiteMetaStatus('ready');
       })
@@ -824,6 +832,56 @@ export function App() {
       controller.abort();
     };
   }, [siteMetaRetrySeq]);
+
+  // Load and mount optional Cloud frontend extensions once site metadata is ready
+  useEffect(() => {
+    if (siteMetaStatus !== 'ready') return;
+    let cancelled = false;
+    const cleanups: Array<() => void> = [];
+
+    loadCloudExtensions()
+      .then(extensions => {
+        if (cancelled || extensions.length === 0) return;
+        const current = editionInfo();
+        for (const ext of extensions) {
+          if (cancelled) break;
+          try {
+            const cleanup = ext.mount?.({
+              edition: current.edition,
+              hasCapability
+            });
+            if (typeof cleanup === 'function') {
+              if (cancelled) {
+                try {
+                  cleanup();
+                } catch (err) {
+                  console.warn('[lingo:edition] Cloud extension cleanup failed:', ext.id, err);
+                }
+              } else {
+                cleanups.push(cleanup);
+              }
+            }
+          } catch (err) {
+            console.warn('[lingo:edition] Cloud extension mount failed:', ext.id, err);
+          }
+        }
+      })
+      .catch(err => {
+        console.warn('[lingo:edition] Failed to initialize cloud extensions:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      while (cleanups.length > 0) {
+        const fn = cleanups.pop();
+        try {
+          fn?.();
+        } catch (err) {
+          console.warn('[lingo:edition] Cloud extension unmount failed:', err);
+        }
+      }
+    };
+  }, [siteMetaStatus, siteMeta.edition]);
 
   // Initial session hydration
   useEffect(() => {

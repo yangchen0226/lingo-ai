@@ -1,4 +1,5 @@
 import { CONFIG } from './config';
+import { getCloud } from './edition';
 import { promises as dns } from 'node:dns';
 import { BlockList, isIP } from 'node:net';
 import { aborted } from 'node:util';
@@ -150,12 +151,23 @@ async function buildPlan(sceneKey:AiSceneKey):Promise<ScenePlan> {
   return {candidates,useLegacyConfig:false,forceLocalRules};
 }
 
-export async function resolveSceneExecutionPlan(sceneKey:AiSceneKey) {
+async function baseSceneExecutionPlan(sceneKey:AiSceneKey) {
   const cached = plans.get(sceneKey);
   if (cached && cached.expires>Date.now()) return cached.plan;
   const plan = buildPlan(sceneKey);
   plans.set(sceneKey,{expires:Date.now()+5000,plan});
   try { return await plan; } catch (error) { if (plans.get(sceneKey)?.plan===plan) plans.delete(sceneKey); throw error; }
+}
+
+export function resolveSceneExecutionPlan(sceneKey:AiSceneKey) {
+  const plan = baseSceneExecutionPlan(sceneKey);
+  const aiPlan = getCloud()?.aiPlan;
+  return aiPlan
+    ? plan.then(base => {
+        const cloned = { ...base, candidates: base.candidates.map(candidate => ({ ...candidate })) };
+        return aiPlan(sceneKey, cloned) ?? cloned;
+      })
+    : plan;
 }
 
 export function modelItem(row:Row,boundScenes:string[]) {

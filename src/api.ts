@@ -644,6 +644,9 @@ export interface SiteMeta {
   appOrigin: string;
   previewOrigin: string;
   isolatedPreview: boolean;
+  edition?: 'community' | 'cloud';
+  capabilities?: Record<string, boolean>;
+  cloud?: { hosted?: boolean };
 }
 
 export interface ApiRequestError extends Error {

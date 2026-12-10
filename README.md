@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://lingo.newpm.ai"><strong>在线体验 Live Demo</strong></a> ·
   <a href="https://lingo.newpm.ai/mcp-guide"><strong>MCP / Skill 接入指南</strong></a> ·
+  <a href="./docs/OPEN_CORE_GOVERNANCE.md"><strong>开源与商业治理</strong></a> ·
   <a href="./README.en.md"><strong>English README</strong></a> ·
   <a href="./SECURITY.md"><strong>安全说明</strong></a>
 </p>
@@ -18,6 +19,24 @@
   <img alt="MCP Streamable HTTP" src="https://img.shields.io/badge/MCP-Streamable%20HTTP-0F172A.svg" />
   <img alt="E2E Suites" src="https://img.shields.io/badge/E2E%20Suites-32%20Passing-10B981.svg" />
 </p>
+
+---
+
+## 版本形态：开源社区版 vs Lingo Cloud 线上版
+
+Lingo AI 采用清晰透明的 **Open-Core** 架构：公开社区发行版（`yangchen0226/lingo-ai`）100% 以 **MIT License** 开源，v1.0 基线功能永久开放；官方托管的 **[Lingo Cloud](https://lingo.newpm.ai)** 则为追求“零运维开箱即用、托管 AI 算力与企业级治理”的团队提供全托管云服务（云端私有扩展仅存在于独立私仓，不改变社区版 MIT 协议）。
+
+| 能力维度 | 开源社区版（Self-Hosted · MIT） | Lingo Cloud 线上版（`lingo.newpm.ai`） |
+| :--- | :--- | :--- |
+| **开源许可** | 公开社区版 100% MIT License（可商用、自托管、自由二次开发） | 官方全托管 SaaS（独立私有云端扩展，不修改社区核心 MIT 协议） |
+| **核心托管 / 全景画布 / 双语 PRD / 远程 MCP / 管理后台 v1** | ✅ 全量永久开源（含 8 工具 MCP、`lgs_` 源码拉取、口令与水印、`/admin` v1） | ✅ 全量包含并持续同步核心升级 |
+| **AI 算力与多模型引擎** | 自备 OpenAI 兼容 API Key（BYOK）；无 Key 时使用本地确定性规则引擎 | ✅ 官方内置托管 AI 算力开箱即用，持续演进多模型容灾路由与额度计量 |
+| **存储与配额** | 自有服务器磁盘与自定义基础配额档位 | ✅ 官方托管存储、更高套餐配额与云端用量/成本治理演进 |
+| **独立预览域运维** | 自行配置独立预览域（`PREVIEW_ORIGIN`）、HTTPS 证书与反代 | ✅ 官方已托管独立无 Cookie 预览域与证书运维，面向多域集群扩展 |
+| **品牌角标与白标** | 完全自主可控（无强制代码锁） | ✅ 托管版按套餐管理品牌角标与白标策略，持续增强风控与审计治理 |
+| **团队协作 / SSO / 计费** | 单实例用户与基础角色权限 | 🗓️ 团队工作空间、企业 SSO（OIDC / SAML）与订阅账单中心（Cloud 规划中） |
+
+**为什么团队选择 [Lingo Cloud (`https://lingo.newpm.ai`)](https://lingo.newpm.ai)？** 无需准备服务器、HTTPS 预览域名或采购调试大模型 API，打开即享 3 秒上线、内置托管 AI 评审与稳定外发体验；如果你需要完全内网私有化部署，直接按下方「快速开始」一键拉起即可。完整 21 项能力边界与治理承诺详见 [开源与商业治理规范](./docs/OPEN_CORE_GOVERNANCE.md)。
 
 ---
 
@@ -176,6 +195,7 @@ npm test
 - 产品需求文档：[docs/PRD.md](./docs/PRD.md)
 - 技术架构与安全规范：[docs/DEV_SPEC.md](./docs/DEV_SPEC.md)
 - 后台控制台设计：[docs/ADMIN_DESIGN.md](./docs/ADMIN_DESIGN.md)
+- 开源与商业治理规范：[docs/OPEN_CORE_GOVERNANCE.md](./docs/OPEN_CORE_GOVERNANCE.md)
 - 安全策略与生产检查清单：[SECURITY.md](./SECURITY.md)
 - 贡献指南：[CONTRIBUTING.md](./CONTRIBUTING.md)
 

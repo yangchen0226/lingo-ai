@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { getCloud } from './edition';
 import path from 'node:path';
 import type { PrdRule } from './aiService';
 import type { PrototypeEvidence } from './prototypeEvidence';
@@ -9,7 +10,8 @@ export const PRD_SKILL_VERSION = '1.0.0';
 export function loadPrdSkill() {
   const directory = [path.join(__dirname,'skills',PRD_SKILL_NAME),path.resolve(__dirname,'../../server/skills',PRD_SKILL_NAME)].find(dir => fs.existsSync(path.join(dir,'SKILL.md')));
   if (!directory) throw new Error('Missing prd-writer skill assets');
-  return {name:PRD_SKILL_NAME,version:PRD_SKILL_VERSION,instructions:fs.readFileSync(path.join(directory,'SKILL.md'),'utf8'),template:fs.readFileSync(path.join(directory,'references/prd-template.md'),'utf8')};
+  const base = {name:PRD_SKILL_NAME,version:PRD_SKILL_VERSION,instructions:fs.readFileSync(path.join(directory,'SKILL.md'),'utf8'),template:fs.readFileSync(path.join(directory,'references/prd-template.md'),'utf8')};
+  return getCloud()?.prdSkill?.(base) ?? base;
 }
 
 const PAGE_FIELD_LIMITS: Record<string, number> = {

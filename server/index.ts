@@ -6,9 +6,10 @@ import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import { CONFIG, isPreviewHost, normalizeHost } from './config';
 import { getDb, flushDb } from './db';
-import { bootstrapSuperAdmin } from './adminAuth';
+import { attachAdminAuth, bootstrapSuperAdmin, checkAdminIpAllowlist, enforceAdminOrigin, requireAdminAuth } from './adminAuth';
 import { getAllEffective } from './configService';
 import { refreshRateLimits } from './rateLimit';
+import { getCloud, initEdition } from './edition';
 import { createAdminRouter } from './routes/adminApi';
 import { runMaintenanceGc } from './opsService';
 import { apiPatGuard, apiRouter } from './routes/api';
@@ -41,6 +42,8 @@ export async function createApp() {
   await getAllEffective();
   await bootstrapSuperAdmin();
   await refreshRateLimits();
+  await initEdition();
+  const cloudModule = getCloud();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -79,8 +82,24 @@ export async function createApp() {
   app.use((req, res, next) => /^\/api\/mcp\/upload\/?$/i.test(req.path) ? next() : appUrlencoded(req, res, next));
 
   // 1. Platform REST API
+  if (cloudModule?.registerAdmin) {
+    const cloudAdminRouter = express.Router();
+    cloudAdminRouter.use(checkAdminIpAllowlist, enforceAdminOrigin, attachAdminAuth, requireAdminAuth, (_req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      next();
+    });
+    cloudModule.registerAdmin(cloudAdminRouter);
+    cloudAdminRouter.use((_req, res) => res.status(404).json({ error: 'API_NOT_FOUND', message: '接口不存在 / Endpoint not found' }));
+    app.use('/api/admin/v1/cloud', cloudAdminRouter);
+  }
   app.use('/api/admin/v1', createAdminRouter());
   app.use('/api', apiRouter);
+  if (cloudModule?.registerApi) {
+    const cloudApiRouter = express.Router();
+    cloudModule.registerApi(cloudApiRouter);
+    app.use('/api/cloud', cloudApiRouter);
+    app.use('/api/cloud', (_req, res) => res.status(404).json({ error:'API_NOT_FOUND', message:'接口不存在 / Endpoint not found' }));
+  }
   app.use('/mcp', mcpRouter);
   app.get('/skill.md', createSkillMdAliasHandler());
 
