@@ -5,7 +5,19 @@ export default defineConfig({
   plugins: [react()],
   build: {
     outDir: 'dist/client',
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+            return 'react-vendor';
+          }
+          if (/[\\/]node_modules[\\/](qrcode|dijkstrajs|encode-utf8)[\\/]/.test(id)) {
+            return 'qrcode';
+          }
+        }
+      }
+    }
   },
   server: {
     port: 5173,

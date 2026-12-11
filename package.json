@@ -30,7 +30,7 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:client": "vite",
     "build:client": "vite build",
-    "build:server": "tsc -p tsconfig.server.json && node -e \"const fs = require('node:fs'); if (fs.existsSync('server/skills')) fs.cpSync('server/skills', 'dist/server/skills', { recursive: true })\"",
+    "build:server": "tsc -p tsconfig.server.json && node scripts/build-overlay.mjs && node -e \"const fs = require('node:fs'); if (fs.existsSync('server/skills')) fs.cpSync('server/skills', 'dist/server/skills', { recursive: true })\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "build": "npm run build:client && npm run build:server",
     "start": "NODE_ENV=production node dist/server/index.js",
@@ -67,5 +67,9 @@
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
     "vite": "^5.4.14"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0",
+    "sharp": "^0.33.5"
   }
 }

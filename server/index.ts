@@ -49,7 +49,7 @@ export async function createApp() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  app.use(compression({filter: (req, res) => !res.locals?.skipCompression && !String(res.getHeader('Content-Type')).includes('text/event-stream') && compression.filter(req, res)}));
+  app.use(compression({filter: (req, res) => res.locals.skipCompression !== true && !res.hasHeader('Content-Encoding') && !String(res.getHeader('Content-Type')).toLowerCase().includes('text/event-stream') && compression.filter(req, res)}));
   app.use(cookieParser());
   app.use((req,res,next) => {
     if (!isPreviewHost(req.get('host'))) return next();
@@ -196,7 +196,8 @@ if (require.main === module) {
         console.log(`Lingo AI server listening on http://0.0.0.0:${CONFIG.PORT}`);
       });
 
-      server.headersTimeout = 60_000;
+      server.keepAliveTimeout = 65_000;
+      server.headersTimeout = 66_000;
       server.requestTimeout = 1_800_000;
       let maintenance:Promise<unknown>|undefined;
       const gcTimer = setInterval(() => {

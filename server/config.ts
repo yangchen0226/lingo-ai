@@ -40,7 +40,12 @@ export const CONFIG = {
   // Optional OpenAI-compatible LLM endpoint (DeepSeek / Qwen / OpenAI / NewAPI)
   LLM_API_KEY: process.env.LLM_API_KEY || '',
   LLM_BASE_URL: (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/$/, ''),
-  LLM_MODEL: process.env.LLM_MODEL || 'deepseek-v4.1-flash'
+  LLM_MODEL: process.env.LLM_MODEL || 'deepseek-v4.1-flash',
+  // Performance & Storage feature flags (all opt-in / graceful-fallback)
+  NGINX_ACCEL_PREFIX: (process.env.NGINX_ACCEL_PREFIX || '').replace(/\/+$/, ''),
+  SQLITE_ENGINE: process.env.SQLITE_ENGINE || 'auto',
+  DERIVATIVES_ENABLED: process.env.DERIVATIVES_ENABLED !== 'false',
+  CAS_DEDUP_ENABLED: process.env.CAS_DEDUP_ENABLED !== 'false'
 };
 
 export function isStrongSigningSecret(value: string): boolean {
@@ -65,15 +70,40 @@ export function normalizeHost(host: string | undefined): string {
   return host.trim().toLowerCase().replace(/\.+(?=:|$)/, '').replace(/:443$/, '');
 }
 
-export function isIsolatedPreviewOrigin(): boolean {
-  if (!CONFIG.IS_PROD) return false;
-  const app = httpsOrigin(CONFIG.APP_ORIGIN), preview = httpsOrigin(CONFIG.PREVIEW_ORIGIN);
+let cachedOriginKey = '';
+let cachedIsolated = false;
+let cachedPreviewHost = '';
+
+function refreshOriginCache() {
+  const key = `${CONFIG.IS_PROD ? 1 : 0}\0${CONFIG.APP_ORIGIN}\0${CONFIG.PREVIEW_ORIGIN}\0${CONFIG.ADMIN_ORIGIN}`;
+  if (key === cachedOriginKey) return;
+  cachedOriginKey = key;
+  if (!CONFIG.IS_PROD) {
+    cachedIsolated = false;
+    cachedPreviewHost = '';
+    return;
+  }
+  const app = httpsOrigin(CONFIG.APP_ORIGIN);
+  const preview = httpsOrigin(CONFIG.PREVIEW_ORIGIN);
   const admin = httpsOrigin(CONFIG.ADMIN_ORIGIN);
-  return !!(app && preview && normalizeHost(preview.host) !== normalizeHost(app.host) && (!CONFIG.ADMIN_ORIGIN || admin && normalizeHost(preview.host) !== normalizeHost(admin.host)));
+  const previewHost = preview ? normalizeHost(preview.host) : '';
+  cachedIsolated = !!(
+    app &&
+    preview &&
+    previewHost !== normalizeHost(app.host) &&
+    (!CONFIG.ADMIN_ORIGIN || (admin && previewHost !== normalizeHost(admin.host)))
+  );
+  cachedPreviewHost = cachedIsolated ? previewHost : '';
+}
+
+export function isIsolatedPreviewOrigin(): boolean {
+  refreshOriginCache();
+  return cachedIsolated;
 }
 
 export function isPreviewHost(host: string | undefined): boolean {
-  return isIsolatedPreviewOrigin() && normalizeHost(host) === normalizeHost(new URL(CONFIG.PREVIEW_ORIGIN).host);
+  refreshOriginCache();
+  return cachedIsolated && normalizeHost(host) === cachedPreviewHost;
 }
 
 export function validateProductionStartupConfig() {

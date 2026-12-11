@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { unpackJson } from './jsonColumn';
 import type { PanoramaEdge, PanoramaNode } from './zipEngine';
 
 export interface PanoramaRequirementPage {
@@ -264,7 +265,7 @@ export function deriveRequirements(
 export function ensurePanorama(rawPanorama: unknown, entryFile: string): PanoramaGraphWithRequirements {
   let panorama: unknown = rawPanorama;
   if (typeof panorama === 'string') {
-    try { panorama = JSON.parse(panorama); } catch { panorama = {}; }
+    panorama = unpackJson(panorama, {});
   }
   const source = panorama && typeof panorama === 'object' ? panorama as Record<string, unknown> : {};
   const nodes = (Array.isArray(source.nodes) ? source.nodes : []).filter((node): node is PanoramaNode => {

@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import QRCode from 'qrcode';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   ApiRequestError,
+  clearProjectsListCache,
   isValidEmailAddress,
   PanoramaCardOffsets,
   PanoramaRequirement,
@@ -10,7 +10,6 @@ import {
   PrdRule,
   ProjectDetail,
   ProjectSummary,
-  ProjectTreePayload,
   QuotaInfo,
   resolvePanoramaRequirements,
   ReviewPin,
@@ -21,22 +20,71 @@ import {
 } from './api';
 import { I18N, Lang } from './i18n';
 import { Icon, LingoGem } from './Icons';
-import { PanoramaGraph } from './PanoramaGraph';
-import { ReviewsWorkspace } from './ReviewsWorkspace';
-import { PrdWorkspace } from './PrdWorkspace';
-import { ReviewSpotlight } from './ReviewSpotlight';
-import { McpConnectModal } from './McpConnectModal';
-import { McpSkillPage } from './McpSkillPage';
-import { SourcePullModal } from './SourcePullModal';
 import { ProjectsWorkspace, ProjectSubTab } from './ProjectsWorkspace';
-import { CanvasSidebar, CanvasRailTab } from './CanvasSidebar';
-import { formatFileSize } from './GitVersionTimeline';
+import { CanvasSidebar, CanvasRailTab, clearPagePrefetchHints } from './CanvasSidebar';
+import { clearVersionDiffCache, formatFileSize } from './GitVersionTimeline';
 import { editionInfo, hasCapability, loadCloudExtensions, setEditionInfo } from './edition';
+import { lazyWithChunkRecovery } from './chunkRecovery';
+
+const PanoramaGraph = lazyWithChunkRecovery(() =>
+  import('./PanoramaGraph').then(m => ({ default: m.PanoramaGraph }))
+);
+const ReviewsWorkspace = lazyWithChunkRecovery(() =>
+  import('./ReviewsWorkspace').then(m => ({ default: m.ReviewsWorkspace }))
+);
+const PrdWorkspace = lazyWithChunkRecovery(() =>
+  import('./PrdWorkspace').then(m => ({ default: m.PrdWorkspace }))
+);
+const ReviewSpotlight = lazyWithChunkRecovery(() =>
+  import('./ReviewSpotlight').then(m => ({ default: m.ReviewSpotlight }))
+);
+const McpConnectModal = lazyWithChunkRecovery(() =>
+  import('./McpConnectModal').then(m => ({ default: m.McpConnectModal }))
+);
+const McpSkillPage = lazyWithChunkRecovery(() =>
+  import('./McpSkillPage').then(m => ({ default: m.McpSkillPage }))
+);
+const SourcePullModal = lazyWithChunkRecovery(() =>
+  import('./SourcePullModal').then(m => ({ default: m.SourcePullModal }))
+);
 
 type NavTab = 'projects' | 'deploy' | 'canvas' | 'reviews' | 'prd';
 
 const LAST_PROJECT_STORAGE_KEY = 'lingo_last_project_id';
 const LAST_OPENED_MAP_STORAGE_KEY = 'lingo_last_opened_map';
+const SITE_META_STORAGE_KEY = 'lingo_site_meta_v1';
+const SITE_META_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const POLL_ACTIVE_MS = 20_000;
+const POLL_IDLE_MS = 60_000;
+const POLL_IDLE_THRESHOLD_MS = 120_000;
+const POLL_VISIBILITY_REFRESH_MIN_GAP_MS = 15_000;
+
+const HIDDEN_LIVE_LAYER_STYLE: React.CSSProperties = {
+  visibility: 'hidden',
+  pointerEvents: 'none',
+  position: 'absolute',
+  inset: 0,
+  zIndex: -1,
+  overflow: 'hidden',
+  animation: 'none'
+};
+
+function WorkspaceSuspenseFallback() {
+  return (
+    <div
+      aria-busy="true"
+      style={{
+        flex: 1,
+        width: '100%',
+        minHeight: 240,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center'
+      }}
+    />
+  );
+}
 
 function readLastOpenedMap(): Record<string, number> {
   try {
@@ -57,18 +105,74 @@ function stripFileExt(filename: string): string {
 }
 
 function ScannableQrSvg({ value, size = 112 }: { value: string; size?: number }) {
-  const qr = useMemo(() => {
-    try {
-      const created = QRCode.create(value || 'https://lingo.ai', {
-        errorCorrectionLevel: 'M'
-      });
-      return { size: created.modules.size, data: created.modules.data };
-    } catch {
-      return null;
-    }
-  }, [value]);
+  const [qr, setQr] = useState<{ size: number; data: Uint8Array } | null>(null);
+  const [qrError, setQrError] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
 
-  if (!qr) return null;
+  useEffect(() => {
+    let cancelled = false;
+    setQrError(false);
+    import('qrcode')
+      .then(mod => {
+        if (cancelled) return;
+        const QRCode = mod.default || mod;
+        const created = QRCode.create(value || 'https://lingo.ai', {
+          errorCorrectionLevel: 'M'
+        });
+        setQr({ size: created.modules.size, data: created.modules.data });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setQr(null);
+          setQrError(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [value, retrySeq]);
+
+  if (qrError) {
+    return (
+      <div
+        role="alert"
+        style={{
+          width: size,
+          height: size,
+          background: '#F8FAFC',
+          border: '1px solid #E2E8F0',
+          borderRadius: 8,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 6,
+          padding: 8,
+          textAlign: 'center',
+          fontSize: 11,
+          color: '#64748B'
+        }}
+      >
+        <span>QR Error</span>
+        <button
+          type="button"
+          className="lg-btn-ghost lg-btn-xs"
+          onClick={() => setRetrySeq(n => n + 1)}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (!qr) {
+    return (
+      <div
+        style={{ width: size, height: size, background: '#FFFFFF', borderRadius: 8 }}
+        aria-busy="true"
+      />
+    );
+  }
   const quiet = 2;
   const total = qr.size + quiet * 2;
   const rects: React.ReactNode[] = [];
@@ -121,6 +225,123 @@ function normalizeSafePreviewOrigin(raw: unknown): string {
   } catch {
     return '';
   }
+}
+
+function normalizeSiteMeta(meta: Partial<SiteMeta> | null | undefined): SiteMeta {
+  const normalizedPreviewOrigin = normalizeSafePreviewOrigin(meta?.previewOrigin);
+  const normalizedAppOrigin =
+    typeof meta?.appOrigin === 'string' ? meta.appOrigin.replace(/\/$/, '') : '';
+  const isolatedPreview = meta?.isolatedPreview === true && Boolean(normalizedPreviewOrigin);
+  return {
+    appOrigin: normalizedAppOrigin,
+    previewOrigin: isolatedPreview ? normalizedPreviewOrigin : '',
+    isolatedPreview,
+    ...(meta?.edition ? { edition: meta.edition } : {}),
+    ...(meta?.capabilities ? { capabilities: meta.capabilities } : {}),
+    ...(meta?.cloud ? { cloud: meta.cloud } : {})
+  };
+}
+
+function readCachedSiteMeta(): SiteMeta | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(SITE_META_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: unknown; meta?: Partial<SiteMeta> } | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.ts !== 'number') return null;
+    if (Date.now() - parsed.ts > SITE_META_CACHE_TTL_MS) return null;
+    if (!parsed.meta || typeof parsed.meta !== 'object') return null;
+    return normalizeSiteMeta(parsed.meta);
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedSiteMeta(meta: SiteMeta): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(
+      SITE_META_STORAGE_KEY,
+      JSON.stringify({ ts: Date.now(), meta })
+    );
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function areSiteMetasEqual(a: SiteMeta, b: SiteMeta): boolean {
+  if (
+    a.appOrigin !== b.appOrigin ||
+    a.previewOrigin !== b.previewOrigin ||
+    a.isolatedPreview !== b.isolatedPreview ||
+    a.edition !== b.edition ||
+    Boolean(a.cloud?.hosted) !== Boolean(b.cloud?.hosted)
+  ) {
+    return false;
+  }
+  const capsA = a.capabilities || {};
+  const capsB = b.capabilities || {};
+  const keysA = Object.keys(capsA);
+  const keysB = Object.keys(capsB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (capsA[key] !== capsB[key]) return false;
+  }
+  return true;
+}
+
+function areQuotasEqual(a: QuotaInfo | null, b: QuotaInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.used === b.used && a.limit === b.limit && a.maxUploadMb === b.maxUploadMb;
+}
+
+function areProjectSummariesEqual(a: ProjectSummary[], b: ProjectSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i];
+    const pb = b[i];
+    if (
+      pa.id !== pb.id ||
+      pa.slug !== pb.slug ||
+      pa.name !== pb.name ||
+      pa.currentVersion !== pb.currentVersion ||
+      pa.shareUrl !== pb.shareUrl ||
+      pa.passcodeEnabled !== pb.passcodeEnabled ||
+      pa.watermarkEnabled !== pb.watermarkEnabled ||
+      pa.shareToolbarEnabled !== pb.shareToolbarEnabled ||
+      pa.shareAiChatEnabled !== pb.shareAiChatEnabled ||
+      pa.expiryDays !== pb.expiryDays ||
+      pa.totalViews !== pb.totalViews ||
+      pa.unreadPins !== pb.unreadPins ||
+      pa.updatedAt !== pb.updatedAt ||
+      pa.pageCount !== pb.pageCount ||
+      pa.requirementCount !== pb.requirementCount ||
+      pa.versionCount !== pb.versionCount ||
+      pa.latestCommitTitle !== pb.latestCommitTitle ||
+      pa.latestSourceChannel !== pb.latestSourceChannel ||
+      pa.latestVersionAt !== pb.latestVersionAt
+    ) {
+      return false;
+    }
+    const reqsA = pa.requirements || [];
+    const reqsB = pb.requirements || [];
+    if (reqsA.length !== reqsB.length) return false;
+    for (let j = 0; j < reqsA.length; j++) {
+      const ra = reqsA[j];
+      const rb = reqsB[j];
+      if (
+        ra.id !== rb.id ||
+        ra.name !== rb.name ||
+        ra.entryPath !== rb.entryPath ||
+        ra.pageCount !== rb.pageCount
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function isMcpGuidePath(pathname: string): boolean {
@@ -179,7 +400,10 @@ export function App() {
   });
   const t = I18N[lang];
 
-  const [siteMeta, setSiteMeta] = useState<SiteMeta>(DEFAULT_SITE_META);
+  const cachedSiteMetaSeed = useMemo(() => readCachedSiteMeta(), []);
+  // Use cached seed ONLY for TLS preconnect hint; gate iframe navigation, prefetch,
+  // and cloud extension mounting on verified /api/meta ('ready').
+  const [siteMeta, setSiteMeta] = useState<SiteMeta>(cachedSiteMetaSeed ?? DEFAULT_SITE_META);
   const [siteMetaStatus, setSiteMetaStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [siteMetaRetrySeq, setSiteMetaRetrySeq] = useState<number>(0);
 
@@ -261,7 +485,7 @@ export function App() {
   const lastLogoutSignalRef = useRef<string | null>(null);
   const sessionVerifyInFlightRef = useRef(false);
 
-  // Panorama Requirement Selection & Tree Cache
+  // Panorama Requirement Selection
   const [selectedRequirementId, setSelectedRequirementId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{
     projectKey: string;
@@ -270,9 +494,6 @@ export function App() {
   } | null>(null);
   const focusSeqRef = useRef(0);
   const switchSeqRef = useRef(0);
-  const treeCacheRef = useRef<Record<string, ProjectTreePayload>>({});
-  const treeEpochRef = useRef<Map<string, number>>(new Map());
-  const treeAbortRef = useRef<Map<string, AbortController>>(new Map());
 
   // Settings form state
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -284,6 +505,10 @@ export function App() {
   const panoramaLayoutQueueRef = useRef<Map<string, PanoramaLayoutQueueEntry>>(new Map());
   const panoramaLayoutAuthGenRef = useRef(0);
   const panoramaFlushViewportRef = useRef<(() => void) | null>(null);
+  const projectsListApplySeqRef = useRef(0);
+  const handleRegisterFlushViewport = useCallback((fn: (() => void) | null) => {
+    panoramaFlushViewportRef.current = fn;
+  }, []);
 
   // Change-password modal state
   const [currentPwdInput, setCurrentPwdInput] = useState('');
@@ -347,6 +572,7 @@ export function App() {
   // Separate iframeTargetRoute (controlled jumps) from visiblePagePath / visibleRouteKey
   // (iframe internal nav & SPA route changes) so internal clicks never double-reload the iframe.
   const [canvasMode, setCanvasMode] = useState<'panorama' | 'live'>('panorama');
+  const [liveMountedProjectId, setLiveMountedProjectId] = useState<string | null>(null);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
   const [iframeTargetRoute, setIframeTargetRoute] = useState<string>('index.html');
   const [iframeNavSeq, setIframeNavSeq] = useState<number>(0);
@@ -586,52 +812,6 @@ export function App() {
     setMcpGuideOpen(false);
   };
 
-  function bumpTreeEpoch(projectId: string): number {
-    const nextEpoch = (treeEpochRef.current.get(projectId) || 0) + 1;
-    treeEpochRef.current.set(projectId, nextEpoch);
-    return nextEpoch;
-  }
-
-  function invalidateTreeCache(projectId?: string) {
-    if (!projectId) {
-      const affectedIds = new Set<string>([
-        ...treeEpochRef.current.keys(),
-        ...treeAbortRef.current.keys(),
-        ...Object.keys(treeCacheRef.current)
-      ]);
-      for (const id of affectedIds) {
-        bumpTreeEpoch(id);
-      }
-      for (const controller of treeAbortRef.current.values()) {
-        controller.abort();
-      }
-      treeAbortRef.current.clear();
-      treeCacheRef.current = {};
-      return;
-    }
-
-    bumpTreeEpoch(projectId);
-    const inFlight = treeAbortRef.current.get(projectId);
-    if (inFlight) {
-      treeAbortRef.current.delete(projectId);
-      inFlight.abort();
-    }
-    if (treeCacheRef.current[projectId]) {
-      const next = { ...treeCacheRef.current };
-      delete next[projectId];
-      treeCacheRef.current = next;
-    }
-  }
-
-  useEffect(() => {
-    return () => {
-      for (const controller of treeAbortRef.current.values()) {
-        controller.abort();
-      }
-      treeAbortRef.current.clear();
-    };
-  }, []);
-
   const toggleLanguage = () => {
     const next: Lang = lang === 'zh' ? 'en' : 'zh';
     setLang(next);
@@ -699,17 +879,24 @@ export function App() {
   function jumpToLivePage(
     pagePath: string,
     openNotes = false,
-    focusPin?: ReviewPin | string | null
+    focusPin?: ReviewPin | string | null,
+    options?: { targetVersion?: 'head' | 'current' }
   ) {
     setPinMode(false);
     const focusPinId = typeof focusPin === 'string' ? focusPin : focusPin?.id || null;
     const rawRoute = typeof focusPin === 'object' && focusPin?.routeKey ? focusPin.routeKey : pagePath;
     // Hashed fallback keys (?__lh=...) can't reconstruct original 1KB+ query params; fall back to pagePath
     const targetRoute = rawRoute.includes('?__lh=') ? pagePath : rawRoute;
+    const wantsHead = (options?.targetVersion ?? 'head') === 'head';
+    const switchingFromHistorical = wantsHead && previewVersion !== null;
+    if (switchingFromHistorical) {
+      setPreviewVersion(null);
+    }
 
     const isSameConfirmedRoute =
-      navTab === 'canvas' &&
-      canvasMode === 'live' &&
+      !switchingFromHistorical &&
+      Boolean(activeProject) &&
+      liveMountedProjectId === activeProject?.id &&
       Boolean(iframeRef.current?.contentWindow) &&
       iframeConfirmedRouteRef.current !== null &&
       iframeConfirmedRouteRef.current === targetRoute;
@@ -722,7 +909,8 @@ export function App() {
     }
 
     if (isSameConfirmedRoute) {
-      // Already confirmed on the exact target route: focus in-place without touching controlled iframe src
+      // Already confirmed on the exact target route (live iframe kept mounted): focus in-place without reloading
+      setVisiblePagePath(pagePath);
       if (focusPinId && iframeRef.current?.contentWindow) {
         // Prototype iframes may run on the dedicated isolated preview origin or an opaque
         // 'null' origin under CSP sandbox, so non-sensitive UI control messages target '*'.
@@ -760,7 +948,11 @@ export function App() {
     pendingOpenMcpModalAfterLoginRef.current = false;
     mcpModalTriggerRef.current = null;
     unreadTotalRef.current = 0;
-    invalidateTreeCache();
+    clearProjectsListCache();
+    clearVersionDiffCache();
+    clearPagePrefetchHints();
+    iframeConfirmedRouteRef.current = null;
+    setLiveMountedProjectId(null);
     setUser(null);
     setQuota(null);
     setProjects([]);
@@ -812,7 +1004,8 @@ export function App() {
     }
   };
 
-  // Hydrate runtime site metadata (dedicated isolated preview origin) on mount or retry
+  // Hydrate runtime site metadata (dedicated isolated preview origin) on mount or retry.
+  // Revalidates in background if seeded optimistically from sessionStorage.
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
@@ -822,22 +1015,13 @@ export function App() {
       .getSiteMeta(controller.signal)
       .then(meta => {
         if (cancelled) return;
-        const normalizedPreviewOrigin = normalizeSafePreviewOrigin(meta?.previewOrigin);
-        const normalizedAppOrigin =
-          typeof meta?.appOrigin === 'string' ? meta.appOrigin.replace(/\/$/, '') : '';
-        const isolatedPreview = meta?.isolatedPreview === true && Boolean(normalizedPreviewOrigin);
+        const normalized = normalizeSiteMeta(meta);
+        writeCachedSiteMeta(normalized);
         setEditionInfo({
-          edition: meta?.edition,
-          capabilities: meta?.capabilities
+          edition: normalized.edition,
+          capabilities: normalized.capabilities
         });
-        setSiteMeta({
-          appOrigin: normalizedAppOrigin,
-          previewOrigin: isolatedPreview ? normalizedPreviewOrigin : '',
-          isolatedPreview,
-          ...(meta?.edition ? { edition: meta.edition } : {}),
-          ...(meta?.capabilities ? { capabilities: meta.capabilities } : {}),
-          ...(meta?.cloud ? { cloud: meta.cloud } : {})
-        });
+        setSiteMeta(prev => (areSiteMetasEqual(prev, normalized) ? prev : normalized));
         setSiteMetaStatus('ready');
       })
       .catch(() => {
@@ -855,7 +1039,46 @@ export function App() {
     };
   }, [siteMetaRetrySeq]);
 
-  // Load and mount optional Cloud frontend extensions once site metadata is ready
+  // Inject <link rel="preconnect"> & <link rel="dns-prefetch"> for isolated preview origin
+  // so cross-origin TLS handshake completes before the user opens Live Preview.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const origin = siteMeta.previewOrigin;
+    if (!origin || origin === window.location.origin) return;
+
+    const added: HTMLLinkElement[] = [];
+    const ensureLink = (rel: string, href: string, crossOrigin?: string) => {
+      const existing = document.head.querySelector<HTMLLinkElement>(
+        `link[rel="${rel}"][data-lingo-preconnect="1"]`
+      );
+      if (existing) {
+        if (existing.href !== href) existing.href = href;
+        return;
+      }
+      const el = document.createElement('link');
+      el.rel = rel;
+      el.href = href;
+      if (crossOrigin !== undefined) el.crossOrigin = crossOrigin;
+      el.dataset.lingoPreconnect = '1';
+      document.head.appendChild(el);
+      added.push(el);
+    };
+
+    ensureLink('preconnect', origin, 'anonymous');
+    ensureLink('dns-prefetch', origin);
+
+    return () => {
+      for (const el of added) {
+        el.remove();
+      }
+    };
+  }, [siteMeta.previewOrigin]);
+
+  // Load and mount optional Cloud frontend extensions once site metadata is verified
+  const capabilitiesKey = useMemo(
+    () => JSON.stringify(siteMeta.capabilities ?? {}),
+    [siteMeta.capabilities]
+  );
   useEffect(() => {
     if (siteMetaStatus !== 'ready') return;
     let cancelled = false;
@@ -903,9 +1126,9 @@ export function App() {
         }
       }
     };
-  }, [siteMetaStatus, siteMeta.edition]);
+  }, [siteMetaStatus, siteMeta.edition, capabilitiesKey]);
 
-  // Initial session hydration
+  // Initial session hydration (parallelizes listProjects + last active project detail)
   useEffect(() => {
     const seq = authReqSeqRef.current;
     (async () => {
@@ -915,7 +1138,20 @@ export function App() {
         if (me.user) {
           setUser(me.user);
           setQuota(me.quota);
-          const list = await api.listProjects();
+          const selSeq = switchSeqRef.current;
+          let lastId: string | null = null;
+          try {
+            lastId = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
+          } catch {
+            lastId = null;
+          }
+
+          const listPromise = api.listProjects();
+          const speculativeDetailPromise = lastId
+            ? api.getProject(lastId).catch(() => null)
+            : null;
+
+          const list = await listPromise;
           if (authReqSeqRef.current !== seq) return;
           setProjects(list.projects);
           setQuota(list.quota);
@@ -925,16 +1161,14 @@ export function App() {
             0
           );
           if (list.projects.length > 0) {
-            const selSeq = switchSeqRef.current;
-            let lastId: string | null = null;
-            try {
-              lastId = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
-            } catch {
-              lastId = null;
+            const hasLastInList = Boolean(lastId && list.projects.some(p => p.id === lastId));
+            const targetId = hasLastInList ? (lastId as string) : list.projects[0].id;
+            let detail =
+              hasLastInList && speculativeDetailPromise ? await speculativeDetailPromise : null;
+            if (!detail) {
+              if (authReqSeqRef.current !== seq || switchSeqRef.current !== selSeq) return;
+              detail = await api.getProject(targetId);
             }
-            const targetId =
-              (lastId && list.projects.some(p => p.id === lastId) ? lastId : list.projects[0].id);
-            const detail = await api.getProject(targetId);
             if (authReqSeqRef.current !== seq || switchSeqRef.current !== selSeq) return;
             applyProjectUpdate(detail.project);
             resetLiveRoute(detail.project.entryFile);
@@ -1169,6 +1403,11 @@ export function App() {
     return () => window.removeEventListener('pagehide', onPageHide);
   }, []);
 
+  const isCanvasLiveViewNow =
+    !mcpGuideOpen && navTab === 'canvas' && canvasMode === 'live' && Boolean(activeProject);
+  const isCanvasLiveViewRef = useRef(isCanvasLiveViewNow);
+  isCanvasLiveViewRef.current = isCanvasLiveViewNow;
+
   // Listen to postMessage from embedded live prototype iframe (strictly source & origin checked)
   useEffect(() => {
     const onMessage = async (ev: MessageEvent) => {
@@ -1198,11 +1437,13 @@ export function App() {
       if (ev.data.type === 'LINGO_PIN_CREATED' && activeProject) {
         const targetProjectId = activeProject.id;
         setPinMode(false);
-        invalidateTreeCache(targetProjectId);
+        clearProjectsListCache();
         const refreshed = await api.getProject(targetProjectId);
         if (activeProjectIdRef.current !== targetProjectId) return;
         applyProjectUpdate(refreshed.project, targetProjectId, { preserveAcknowledgedLayout: true });
-        showToast(lang === 'zh' ? '批注已落点保存' : 'Review pin saved');
+        if (isCanvasLiveViewRef.current) {
+          showToast(lang === 'zh' ? '批注已落点保存' : 'Review pin saved');
+        }
       } else if (ev.data.type === 'LINGO_PAGE_LOADED' && typeof ev.data.pagePath === 'string') {
         // Update visible page & SPA route metadata without modifying iframe src (prevents double reload!)
         const nextPage = ev.data.pagePath;
@@ -1211,7 +1452,7 @@ export function App() {
         iframeConfirmedRouteRef.current = nextRoute;
         setVisiblePagePath(nextPage);
         setPinMode(false);
-      } else if (ev.data.type === 'LINGO_OPEN_REVIEW' && activeProject) {
+      } else if (ev.data.type === 'LINGO_OPEN_REVIEW' && activeProject && isCanvasLiveViewRef.current) {
         closePopovers();
         setSpotlightFocusSeq(seq => seq + 1);
       }
@@ -1220,13 +1461,49 @@ export function App() {
     return () => window.removeEventListener('message', onMessage);
   }, [activeProject, lang, siteMeta.previewOrigin]);
 
-  // Reset pinMode and confirmed iframe route when switching away from live preview
+  // Lazily mark activeProject as live-mounted on first Live visit, and clear on project removal
   useEffect(() => {
-    if (navTab !== 'canvas' || canvasMode !== 'live') {
-      setPinMode(false);
+    if (isCanvasLiveViewNow && activeProject) {
+      setLiveMountedProjectId(prev => (prev === activeProject.id ? prev : activeProject.id));
+    } else if (!activeProject) {
+      setLiveMountedProjectId(null);
+      iframeConfirmedRouteRef.current = null;
+    } else if (liveMountedProjectId && liveMountedProjectId !== activeProject.id) {
+      setLiveMountedProjectId(null);
       iframeConfirmedRouteRef.current = null;
     }
-  }, [navTab, canvasMode]);
+  }, [isCanvasLiveViewNow, activeProject?.id, liveMountedProjectId]);
+
+  // Turn off pinMode, notify lifecycle, pause same-origin media & blur hidden live iframe when leaving live view
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (win) {
+      win.postMessage({ type: 'LINGO_LIFECYCLE', visible: isCanvasLiveViewNow }, '*');
+    }
+    if (!isCanvasLiveViewNow) {
+      setPinMode(false);
+      if (win) {
+        win.postMessage({ type: 'LINGO_SET_PIN_MODE', enabled: false }, '*');
+      }
+      try {
+        const doc = iframeRef.current?.contentDocument;
+        if (doc) {
+          doc.querySelectorAll('audio, video').forEach(el => {
+            try {
+              (el as HTMLMediaElement).pause();
+            } catch {
+              // ignore
+            }
+          });
+        }
+      } catch {
+        // cross-origin iframe cannot be accessed directly
+      }
+      if (typeof document !== 'undefined' && document.activeElement === iframeRef.current) {
+        iframeRef.current?.blur();
+      }
+    }
+  }, [isCanvasLiveViewNow]);
 
   // Reset pinMode and confirmed iframe route whenever the live iframe remounts on a new project, version, or origin
   useEffect(() => {
@@ -1322,23 +1599,61 @@ export function App() {
     activeProjectIdRef.current = activeProject?.id || null;
   }, [activeProject?.id]);
 
-  // Poll inbox so visitor pins from shared links are pushed automatically to the owner
+  const newPinToastRef = useRef(t.newPinToast);
+  newPinToastRef.current = t.newPinToast;
+
+  // Visibility-aware, idle-adaptive inbox polling so visitor pins push automatically
+  // with zero background traffic while hidden and zero wasted renders when unchanged.
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
-    const tick = async () => {
+    let timerId: number | null = null;
+    let inFlight = false;
+    let hadError = false;
+    let lastPollAt = Date.now();
+    let lastActivityAt = Date.now();
+    let lastMoveTrackAt = 0;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const getNextDelay = () => {
+      if (hadError) return POLL_IDLE_MS;
+      return Date.now() - lastActivityAt >= POLL_IDLE_THRESHOLD_MS ? POLL_IDLE_MS : POLL_ACTIVE_MS;
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void runPoll();
+      }, getNextDelay());
+    };
+
+    const runPoll = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      lastPollAt = Date.now();
+      const applySeq = ++projectsListApplySeqRef.current;
       try {
         const list = await api.listProjects();
-        if (cancelled) return;
-        setProjects(list.projects);
-        setQuota(list.quota);
+        if (cancelled || projectsListApplySeqRef.current !== applySeq) return;
+        hadError = false;
+        setProjects(prev => (areProjectSummariesEqual(prev, list.projects) ? prev : list.projects));
+        setQuota(prev => (areQuotasEqual(prev, list.quota) ? prev : list.quota));
         const totalUnread = list.projects.reduce(
           (sum, item) => sum + (item.unreadPins || 0),
           0
         );
         if (totalUnread > unreadTotalRef.current) {
-          invalidateTreeCache();
-          showToast(t.newPinToast);
+          showToast(newPinToastRef.current);
           const currentId = activeProjectIdRef.current;
           if (currentId) {
             const summary = list.projects.find(item => item.id === currentId);
@@ -1380,15 +1695,64 @@ export function App() {
         }
         unreadTotalRef.current = totalUnread;
       } catch {
-        // Ignore transient polling errors
+        hadError = true;
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
     };
-    const timer = setInterval(tick, 20000);
+
+    const markActive = () => {
+      const now = Date.now();
+      const wasIdle = now - lastActivityAt >= POLL_IDLE_THRESHOLD_MS;
+      lastActivityAt = now;
+      if (
+        wasIdle &&
+        !hadError &&
+        timerId !== null &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        scheduleNext();
+      }
+    };
+
+    const onPointerMove = () => {
+      const now = Date.now();
+      if (now - lastMoveTrackAt < 5000) return;
+      lastMoveTrackAt = now;
+      markActive();
+    };
+
+    const onVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'hidden') {
+        clearTimer();
+        return;
+      }
+      if (Date.now() - lastPollAt >= POLL_VISIBILITY_REFRESH_MIN_GAP_MS) {
+        clearTimer();
+        void runPoll();
+      } else {
+        scheduleNext();
+      }
+    };
+
+    window.addEventListener('pointerdown', markActive, { passive: true });
+    window.addEventListener('keydown', markActive, { passive: true });
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    scheduleNext();
+
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimer();
+      window.removeEventListener('pointerdown', markActive);
+      window.removeEventListener('keydown', markActive);
+      window.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [user, lang]);
+  }, [user?.id]);
 
   // Switching projects resets AI triage cache & Spotlight focus trigger
   useEffect(() => {
@@ -1487,6 +1851,7 @@ export function App() {
       const detail = await api.getProject(projectId);
       if (switchSeqRef.current !== reqSeq) return;
       const guideNavUnchanged = guideNavSeqRef.current === navSeq;
+      clearPagePrefetchHints();
       iframeConfirmedRouteRef.current = null;
       setPreviewVersion(null);
       applyProjectUpdate(detail.project);
@@ -1518,9 +1883,10 @@ export function App() {
 
   async function refreshProjectList() {
     const authSeq = authReqSeqRef.current;
+    const applySeq = ++projectsListApplySeqRef.current;
     try {
       const list = await api.listProjects();
-      if (authReqSeqRef.current !== authSeq) return;
+      if (authReqSeqRef.current !== authSeq || projectsListApplySeqRef.current !== applySeq) return;
       setProjects(list.projects);
       setQuota(list.quota);
       unreadTotalRef.current = list.projects.reduce((s, p) => s + (p.unreadPins || 0), 0);
@@ -1623,7 +1989,6 @@ export function App() {
         const finalProject = res.project;
         if (mcpGuideOpenRef.current) closeMcpGuide();
         switchSeqRef.current += 1;
-        invalidateTreeCache(finalProject.id);
         setPreviewVersion(null);
         applyProjectUpdate(finalProject);
         resetLiveRoute(finalProject.entryFile);
@@ -1664,7 +2029,6 @@ export function App() {
         ...(changelog ? { changelog } : {})
       });
       if (res.project) {
-        invalidateTreeCache(res.project.id);
         if (activeProjectRef.current?.id === targetProjectId) {
           setPreviewVersion(null);
           applyProjectUpdate(res.project, targetProjectId);
@@ -1700,7 +2064,6 @@ export function App() {
       } else if (res.project) {
         if (mcpGuideOpenRef.current) closeMcpGuide();
         switchSeqRef.current += 1;
-        invalidateTreeCache(res.project.id);
         setPreviewVersion(null);
         applyProjectUpdate(res.project);
         resetLiveRoute(res.project.entryFile);
@@ -1970,8 +2333,9 @@ export function App() {
       if (confirmDialog.kind === 'delete-project') {
         if (confirmInput.trim() !== project.name) return;
         await api.deleteProject(project.id);
-        invalidateTreeCache(project.id);
         setConfirmDialog(null);
+        iframeConfirmedRouteRef.current = null;
+        setLiveMountedProjectId(null);
         setActiveProject(null);
         setPreviewVersion(null);
         setHistoricalPanorama(null);
@@ -2017,7 +2381,6 @@ export function App() {
         const targetProjectId = project.id;
         const version = confirmDialog.version;
         const res = await api.rollback(targetProjectId, version);
-        invalidateTreeCache(targetProjectId);
         if (activeProjectRef.current?.id === targetProjectId) {
           setPreviewVersion(null);
           applyProjectUpdate(res.project, targetProjectId);
@@ -2252,7 +2615,6 @@ export function App() {
     setSettingsBusy(true);
     try {
       const res = await api.updateSettings(targetProjectId, patch);
-      invalidateTreeCache(targetProjectId);
       if (projectMutationSeqRef.current.get(targetProjectId) === seq) {
         syncProjectSummaryInList(res.project);
       }
@@ -2294,7 +2656,6 @@ export function App() {
     setSettingsSaving(true);
     try {
       const res = await api.updateSettings(targetProjectId, patch);
-      invalidateTreeCache(targetProjectId);
       if (projectMutationSeqRef.current.get(targetProjectId) === seq) {
         syncProjectSummaryInList(res.project);
       }
@@ -2728,7 +3089,6 @@ export function App() {
     const targetProjectId = activeProject.id;
     try {
       const res = await api.updatePinStatus(targetProjectId, pinId, status);
-      invalidateTreeCache(targetProjectId);
       if (activeProjectRef.current?.id === targetProjectId) {
         applyProjectUpdate(res.project, targetProjectId, { preserveAcknowledgedLayout: true });
       }
@@ -2744,7 +3104,6 @@ export function App() {
     const prevUnread = activeProject.unreadPins || 0;
     try {
       await api.markPinsSeen(targetProjectId);
-      invalidateTreeCache(targetProjectId);
       const now = Date.now();
       if (activeProjectRef.current?.id === targetProjectId) {
         setActiveProject(prev =>
@@ -2964,10 +3323,12 @@ export function App() {
 
   // ==================== Main Zen Workspace Shell ====================
   const isDeployCentered = !mcpGuideOpen && navTab === 'deploy';
-  const isPanoramaView =
-    !mcpGuideOpen && navTab === 'canvas' && canvasMode === 'panorama' && Boolean(activeProject);
-  const isCanvasLiveView =
-    !mcpGuideOpen && navTab === 'canvas' && canvasMode === 'live' && Boolean(activeProject);
+  const isCanvasTabVisible = !mcpGuideOpen && navTab === 'canvas' && Boolean(activeProject);
+  const isPanoramaView = isCanvasTabVisible && canvasMode === 'panorama';
+  const isCanvasLiveView = isCanvasTabVisible && canvasMode === 'live';
+  const keepLiveIframeMounted = Boolean(
+    activeProject && (isCanvasLiveView || liveMountedProjectId === activeProject.id)
+  );
   const isWorkspaceTab =
     !mcpGuideOpen &&
     (navTab === 'projects' ||
@@ -3374,27 +3735,29 @@ export function App() {
         }`}
       >
         {/* ==================== 0. DEDICATED MCP & SKILL GUIDE (/mcp-guide) ==================== */}
-        {mcpGuideOpen ? (
-          <McpSkillPage
-            lang={lang}
-            isLoggedIn={Boolean(user)}
-            onBack={closeMcpGuide}
-            onOpenTokenModal={() => {
-              closePopovers();
-              openMcpModal();
-            }}
-            onOpenLogin={() => {
-              pendingOpenMcpModalAfterLoginRef.current = true;
-              closePopovers();
-              showToast(t.mcpGuideLoginPrompt);
-              openAuthView('login');
-            }}
-            onToast={showToast}
-          />
-        ) : (
-          <>
+        {mcpGuideOpen && (
+          <Suspense fallback={<WorkspaceSuspenseFallback />}>
+            <McpSkillPage
+              lang={lang}
+              isLoggedIn={Boolean(user)}
+              onBack={closeMcpGuide}
+              onOpenTokenModal={() => {
+                closePopovers();
+                openMcpModal();
+              }}
+              onOpenLogin={() => {
+                pendingOpenMcpModalAfterLoginRef.current = true;
+                closePopovers();
+                showToast(t.mcpGuideLoginPrompt);
+                openAuthView('login');
+              }}
+              onToast={showToast}
+            />
+          </Suspense>
+        )}
+
         {/* ==================== 1. PROJECTS MASTER-DETAIL HUB ==================== */}
-        {navTab === 'projects' && (
+        {!mcpGuideOpen && navTab === 'projects' && (
           <ProjectsWorkspace
             projects={projects}
             activeProject={activeProject}
@@ -3463,7 +3826,7 @@ export function App() {
         )}
 
         {/* ==================== 2. PURE NEW-PROJECT DEPLOY VIEW ==================== */}
-        {navTab === 'deploy' && (
+        {!mcpGuideOpen && navTab === 'deploy' && (
           <div className="lg-deploy-wrap lg-deploy-pure">
             {deployReceipt ? (
               (() => {
@@ -3743,9 +4106,14 @@ export function App() {
         )}
 
         {/* ==================== 3. CANVAS VIEW (DOCKED 3-COLUMN STAGE) ==================== */}
-        {navTab === 'canvas' && !activeProject && renderNoProjectState()}
-        {navTab === 'canvas' && activeProject && (
-          <div className="lg-canvas-wrap">
+        {!mcpGuideOpen && navTab === 'canvas' && !activeProject && renderNoProjectState()}
+        {(isCanvasTabVisible || keepLiveIframeMounted) && activeProject && (
+          <div
+            className="lg-canvas-wrap"
+            style={isCanvasTabVisible ? undefined : HIDDEN_LIVE_LAYER_STYLE}
+            aria-hidden={!isCanvasTabVisible || undefined}
+          >
+            {isCanvasTabVisible && (
             <div className="lg-canvas-head">
               <div className="lg-subtoolbar">
                 <button
@@ -3824,7 +4192,7 @@ export function App() {
                         className="lg-page-select"
                         aria-label={t.pageSwitcherLabel}
                         value={visiblePagePath}
-                        onChange={e => jumpToLivePage(e.target.value)}
+                        onChange={e => jumpToLivePage(e.target.value, false, null, { targetVersion: 'current' })}
                       >
                         {!livePageOptions.some(p => p.path === visiblePagePath) && (
                           <option value={visiblePagePath}>{visiblePagePath}</option>
@@ -3901,8 +4269,10 @@ export function App() {
                 ) : null}
               </div>
             </div>
+            )}
 
             <div className="lg-canvas-body">
+              {isCanvasTabVisible && (
               <CanvasSidebar
                 project={activeProject}
                 projects={projects}
@@ -3931,6 +4301,23 @@ export function App() {
                 uploading={uploading}
                 mobileOpen={mobileRailOpen}
                 lang={lang}
+                getPagePrefetchUrl={pagePath => {
+                  if (
+                    !activeProject ||
+                    activeProject.passcodeEnabled ||
+                    siteMetaStatus !== 'ready'
+                  ) {
+                    return null;
+                  }
+                  return buildIframeSrc(
+                    activeProject.slug,
+                    effectiveLiveVersion,
+                    pagePath,
+                    null,
+                    false,
+                    isPreviewingHistorical
+                  );
+                }}
                 onChangeRailTab={tab => {
                   if (canvasMode === 'panorama') {
                     setRailTabPanorama(tab);
@@ -3957,7 +4344,11 @@ export function App() {
                     seq: focusSeqRef.current
                   });
                 }}
-                onSelectPage={pagePath => jumpToLivePage(pagePath, false)}
+                onSelectPage={pagePath =>
+                  jumpToLivePage(pagePath, false, null, {
+                    targetVersion: canvasMode === 'live' && isPreviewingHistorical ? 'current' : 'head'
+                  })
+                }
                 onSwitchProject={projectId => void switchProject(projectId)}
                 onViewAllProjects={() => setNavTab('projects')}
                 onOpenHotUpdate={openHotUpdateModal}
@@ -3970,59 +4361,66 @@ export function App() {
                 onVersionMetaUpdated={handleVersionMetaUpdated}
                 onToast={showToast}
               />
+              )}
 
-              <div className="lg-canvas-stage">
-                {canvasMode === 'panorama' ? (
+              <div className="lg-canvas-stage" style={{ position: 'relative' }}>
+                {isPanoramaView && (
                   <div className="lg-pano-board">
-                    <PanoramaGraph
-                      projectKey={`${activeProject.id}:v${activeProject.currentVersion}`}
-                      layoutKey={`${activeProject.id}:v${activeProject.currentVersion}`}
-                      nodes={activeProject.panorama.nodes}
-                      edges={activeProject.panorama.edges}
-                      entryFile={activeProject.entryFile}
-                      pins={activeProject.pins}
-                      lang={lang}
-                      requirements={activeRequirements}
-                      selectedRequirementId={selectedRequirementId}
-                      focusRequest={focusRequest}
-                      initialCardOffsets={activeProject.panorama.cardOffsets}
-                      initialViewport={activeProject.panorama.viewport}
-                      onConsumeFocusRequest={seq =>
-                        setFocusRequest(prev => (prev && prev.seq === seq ? null : prev))
-                      }
-                      registerFlushViewport={fn => {
-                        panoramaFlushViewportRef.current = fn;
-                      }}
-                      onSaveCardOffsets={offsets =>
-                        void handleSavePanoramaLayout(
-                          offsets,
-                          activeProject.id,
-                          activeProject.currentVersion
-                        )
-                      }
-                      onSaveViewport={viewport =>
-                        void handleSavePanoramaViewport(
-                          viewport,
-                          activeProject.id,
-                          activeProject.currentVersion
-                        )
-                      }
-                      onSelectRequirement={reqId => {
-                        setSelectedRequirementId(reqId);
-                        if (reqId === null) setFocusRequest(null);
-                      }}
-                      onOpenPage={pagePath => jumpToLivePage(pagePath, false)}
-                      onOpenPagePins={pagePath => {
-                        setReviewsPage(pagePath);
-                        setReviewsStatus('all');
-                        setReviewsUnreadOnly(false);
-                        setNavTab('reviews');
-                      }}
-                    />
+                    <Suspense fallback={<WorkspaceSuspenseFallback />}>
+                      <PanoramaGraph
+                        projectKey={`${activeProject.id}:v${activeProject.currentVersion}`}
+                        layoutKey={`${activeProject.id}:v${activeProject.currentVersion}`}
+                        nodes={activeProject.panorama.nodes}
+                        edges={activeProject.panorama.edges}
+                        entryFile={activeProject.entryFile}
+                        pins={activeProject.pins}
+                        lang={lang}
+                        requirements={activeRequirements}
+                        selectedRequirementId={selectedRequirementId}
+                        focusRequest={focusRequest}
+                        initialCardOffsets={activeProject.panorama.cardOffsets}
+                        initialViewport={activeProject.panorama.viewport}
+                        onConsumeFocusRequest={seq =>
+                          setFocusRequest(prev => (prev && prev.seq === seq ? null : prev))
+                        }
+                        registerFlushViewport={handleRegisterFlushViewport}
+                        onSaveCardOffsets={offsets =>
+                          void handleSavePanoramaLayout(
+                            offsets,
+                            activeProject.id,
+                            activeProject.currentVersion
+                          )
+                        }
+                        onSaveViewport={viewport =>
+                          void handleSavePanoramaViewport(
+                            viewport,
+                            activeProject.id,
+                            activeProject.currentVersion
+                          )
+                        }
+                        onSelectRequirement={reqId => {
+                          setSelectedRequirementId(reqId);
+                          if (reqId === null) setFocusRequest(null);
+                        }}
+                        onOpenPage={pagePath => jumpToLivePage(pagePath, false)}
+                        onOpenPagePins={pagePath => {
+                          setReviewsPage(pagePath);
+                          setReviewsStatus('all');
+                          setReviewsUnreadOnly(false);
+                          setNavTab('reviews');
+                        }}
+                      />
+                    </Suspense>
                   </div>
-                ) : (
-                  <div className="lg-live-stage-col">
-                    {isPreviewingHistorical && previewVersion !== null && (
+                )}
+
+                {keepLiveIframeMounted && (
+                  <div
+                    className="lg-live-stage-col"
+                    style={isCanvasLiveView ? undefined : HIDDEN_LIVE_LAYER_STYLE}
+                    aria-hidden={!isCanvasLiveView || undefined}
+                  >
+                    {isCanvasLiveView && isPreviewingHistorical && previewVersion !== null && (
                       <div className="lg-hist-banner" role="status">
                         <div className="lg-hist-banner-text">
                           <Icon name="history" size={14} />
@@ -4055,7 +4453,7 @@ export function App() {
                     <div className={`lg-live-wrap ${viewportMode === 'mobile' ? 'is-mobile' : ''}`}>
                       <div
                         className={`lg-iframe-stage ${viewportMode === 'mobile' ? 'mobile' : ''} ${
-                          pageNotesOpen ? 'with-notes' : ''
+                          isCanvasLiveView && pageNotesOpen ? 'with-notes' : ''
                         }`}
                       >
                         {activeProject.passcodeEnabled || siteMetaStatus === 'ready' ? (
@@ -4063,6 +4461,8 @@ export function App() {
                             key={`${activeProject.id}:${effectiveLiveVersion}:${activeProject.passcodeEnabled ? 1 : 0}:${useIsolatedPreview ? 1 : 0}:${iframeNavSeq}`}
                             ref={iframeRef}
                             title={activeProject.name}
+                            tabIndex={isCanvasLiveView ? 0 : -1}
+                            aria-hidden={!isCanvasLiveView || undefined}
                             src={buildIframeSrc(
                               activeProject.slug,
                               effectiveLiveVersion,
@@ -4110,7 +4510,7 @@ export function App() {
                         )}
                       </div>
 
-                      {pageNotesOpen && !isPreviewingHistorical && (
+                      {isCanvasLiveView && pageNotesOpen && !isPreviewingHistorical && (
                         <>
                           <div
                             className="lg-sheet-backdrop"
@@ -4210,113 +4610,117 @@ export function App() {
         )}
 
         {/* ==================== 4. REVIEWS WORKSPACE (FULL-WIDTH MASTER-DETAIL) ==================== */}
-        {navTab === 'reviews' && !activeProject && renderNoProjectState()}
-        {navTab === 'reviews' && activeProject && (
-          <ReviewsWorkspace
-            key={activeProject.id}
-            pins={activeProject.pins}
-            filteredPins={filteredReviewPins}
-            openPinCount={openPinCount}
-            unreadPins={activeProject.unreadPins}
-            reviewsStatus={reviewsStatus}
-            reviewsPage={reviewsPage}
-            reviewsUnreadOnly={reviewsUnreadOnly}
-            pageOptions={pageOptions}
-            lang={lang}
-            onChangeStatusFilter={setReviewsStatus}
-            onChangePageFilter={setReviewsPage}
-            onChangeUnreadOnly={setReviewsUnreadOnly}
-            onClearFilters={() => {
-              setReviewsStatus('all');
-              setReviewsPage('all');
-              setReviewsUnreadOnly(false);
-            }}
-            onMarkAllRead={markAllRead}
-            onSetPinStatus={setPinStatus}
-            onLocatePin={pin => jumpToLivePage(pin.pagePath, true, pin)}
-            onCopyPrompt={copyPinPrompt}
-            onReanalyzePin={reanalyzePin}
-            verdictLabel={verdictLabel}
-          />
+        {!mcpGuideOpen && navTab === 'reviews' && !activeProject && renderNoProjectState()}
+        {!mcpGuideOpen && navTab === 'reviews' && activeProject && (
+          <Suspense fallback={<WorkspaceSuspenseFallback />}>
+            <ReviewsWorkspace
+              key={activeProject.id}
+              pins={activeProject.pins}
+              filteredPins={filteredReviewPins}
+              openPinCount={openPinCount}
+              unreadPins={activeProject.unreadPins}
+              reviewsStatus={reviewsStatus}
+              reviewsPage={reviewsPage}
+              reviewsUnreadOnly={reviewsUnreadOnly}
+              pageOptions={pageOptions}
+              lang={lang}
+              onChangeStatusFilter={setReviewsStatus}
+              onChangePageFilter={setReviewsPage}
+              onChangeUnreadOnly={setReviewsUnreadOnly}
+              onClearFilters={() => {
+                setReviewsStatus('all');
+                setReviewsPage('all');
+                setReviewsUnreadOnly(false);
+              }}
+              onMarkAllRead={markAllRead}
+              onSetPinStatus={setPinStatus}
+              onLocatePin={pin => jumpToLivePage(pin.pagePath, true, pin)}
+              onCopyPrompt={copyPinPrompt}
+              onReanalyzePin={reanalyzePin}
+              verdictLabel={verdictLabel}
+            />
+          </Suspense>
         )}
 
         {/* ==================== 5. PRD SPECIFICATION WORKSPACE (FULL-WIDTH TWO-PANE) ==================== */}
-        {navTab === 'prd' && !activeProject && renderNoProjectState()}
-        {navTab === 'prd' && activeProject && (
-          <PrdWorkspace
-            key={activeProject.id}
-            projectName={activeProject.name}
-            basedOnVersion={activeProject.prd.basedOnVersion}
-            rules={activeProject.prd.rules}
-            markdownZh={activeProject.prd.markdownZh}
-            markdownEn={activeProject.prd.markdownEn}
-            skillName={activeProject.prd.skillName}
-            skillVersion={activeProject.prd.skillVersion}
-            generatedBy={activeProject.prd.generatedBy}
-            pageOptions={pageOptions}
-            lang={lang}
-            editingRuleId={editingRuleProjectId === activeProject.id ? editingRuleId : null}
-            ruleDraftTitle={ruleDraftTitle}
-            ruleDraftDesc={ruleDraftDesc}
-            prdSaving={prdSaving}
-            onChangeDraftTitle={val => {
-              if (!prdSavingRef.current) setRuleDraftTitle(val);
-            }}
-            onChangeDraftDesc={val => {
-              if (!prdSavingRef.current) setRuleDraftDesc(val);
-            }}
-            onStartEditRule={startEditRule}
-            onStartAddRule={startAddRule}
-            onCancelEdit={cancelRuleEdit}
-            onSaveRuleEdit={saveRuleEdit}
-            onSaveMarkdown={persistPrdMarkdown}
-            onRequestDeleteRule={ruleId => {
-              closePopovers();
-              setConfirmDialog({ kind: 'delete-rule', ruleId });
-            }}
-            onRequestRegenerate={() => {
-              closePopovers();
-              setConfirmDialog({ kind: 'regenerate' });
-            }}
-            onExportMd={exportPrdMarkdown}
-            onJumpSourcePage={pagePath => jumpToLivePage(pagePath)}
-          />
-        )}
-          </>
+        {!mcpGuideOpen && navTab === 'prd' && !activeProject && renderNoProjectState()}
+        {!mcpGuideOpen && navTab === 'prd' && activeProject && (
+          <Suspense fallback={<WorkspaceSuspenseFallback />}>
+            <PrdWorkspace
+              key={activeProject.id}
+              projectName={activeProject.name}
+              basedOnVersion={activeProject.prd.basedOnVersion}
+              rules={activeProject.prd.rules}
+              markdownZh={activeProject.prd.markdownZh}
+              markdownEn={activeProject.prd.markdownEn}
+              skillName={activeProject.prd.skillName}
+              skillVersion={activeProject.prd.skillVersion}
+              generatedBy={activeProject.prd.generatedBy}
+              pageOptions={pageOptions}
+              lang={lang}
+              editingRuleId={editingRuleProjectId === activeProject.id ? editingRuleId : null}
+              ruleDraftTitle={ruleDraftTitle}
+              ruleDraftDesc={ruleDraftDesc}
+              prdSaving={prdSaving}
+              onChangeDraftTitle={val => {
+                if (!prdSavingRef.current) setRuleDraftTitle(val);
+              }}
+              onChangeDraftDesc={val => {
+                if (!prdSavingRef.current) setRuleDraftDesc(val);
+              }}
+              onStartEditRule={startEditRule}
+              onStartAddRule={startAddRule}
+              onCancelEdit={cancelRuleEdit}
+              onSaveRuleEdit={saveRuleEdit}
+              onSaveMarkdown={persistPrdMarkdown}
+              onRequestDeleteRule={ruleId => {
+                closePopovers();
+                setConfirmDialog({ kind: 'delete-rule', ruleId });
+              }}
+              onRequestRegenerate={() => {
+                closePopovers();
+                setConfirmDialog({ kind: 'regenerate' });
+              }}
+              onExportMd={exportPrdMarkdown}
+              onJumpSourcePage={pagePath => jumpToLivePage(pagePath)}
+            />
+          </Suspense>
         )}
       </main>
 
       {/* ==================== Bottom Floating ⌘J Multi-Turn AI Review Spotlight ==================== */}
       {!mcpGuideOpen && activeProject && navTab !== 'deploy' && navTab !== 'projects' && (
-        <ReviewSpotlight
-          key={activeProject.id}
-          projectId={activeProject.id}
-          projectName={activeProject.name}
-          lang={lang}
-          pagePath={visiblePagePath}
-          scope={navTab === 'canvas' && canvasMode === 'live' ? 'page' : 'project'}
-          focusSeq={spotlightFocusSeq}
-          onOpenPage={targetPath => {
-            const alreadyOnTargetLivePage =
-              navTab === 'canvas' &&
-              canvasMode === 'live' &&
-              targetPath === visiblePagePath;
-            if (targetPath && !alreadyOnTargetLivePage) {
-              jumpToLivePage(targetPath);
-            } else {
-              showToast(lang === 'zh' ? '已在当前页面' : 'Already on this page');
-            }
-          }}
-          onOpenRule={code => {
-            setNavTab('prd');
-            showToast(
-              lang === 'zh'
-                ? `已切换至 PRD 文档（规则 ${code}）`
-                : `Opened PRD spec (Rule ${code})`
-            );
-          }}
-          onToast={showToast}
-        />
+        <Suspense fallback={null}>
+          <ReviewSpotlight
+            key={activeProject.id}
+            projectId={activeProject.id}
+            projectName={activeProject.name}
+            lang={lang}
+            pagePath={visiblePagePath}
+            scope={navTab === 'canvas' && canvasMode === 'live' ? 'page' : 'project'}
+            focusSeq={spotlightFocusSeq}
+            onOpenPage={targetPath => {
+              const alreadyOnTargetLivePage =
+                navTab === 'canvas' &&
+                canvasMode === 'live' &&
+                targetPath === visiblePagePath;
+              if (targetPath && !alreadyOnTargetLivePage) {
+                jumpToLivePage(targetPath);
+              } else {
+                showToast(lang === 'zh' ? '已在当前页面' : 'Already on this page');
+              }
+            }}
+            onOpenRule={code => {
+              setNavTab('prd');
+              showToast(
+                lang === 'zh'
+                  ? `已切换至 PRD 文档（规则 ${code}）`
+                  : `Opened PRD spec (Rule ${code})`
+              );
+            }}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
 
       {/* ==================== Change Account Password Modal ==================== */}
@@ -4403,24 +4807,28 @@ export function App() {
 
       {/* ==================== MCP Connect & Token Management Modal ==================== */}
       {showMcpModal && user && (
-        <McpConnectModal
-          lang={lang}
-          onClose={() => setShowMcpModal(false)}
-          onToast={showToast}
-          onOpenGuide={openMcpGuide}
-        />
+        <Suspense fallback={null}>
+          <McpConnectModal
+            lang={lang}
+            onClose={() => setShowMcpModal(false)}
+            onToast={showToast}
+            onOpenGuide={openMcpGuide}
+          />
+        </Suspense>
       )}
 
       {/* ==================== Share-Link Source Pull Auth Modal ==================== */}
       {showSourcePullModal && activeProject && (
-        <SourcePullModal
-          project={activeProject}
-          lang={lang}
-          appOrigin={siteMeta.appOrigin}
-          onClose={() => setShowSourcePullModal(false)}
-          onToast={showToast}
-          onUpdated={handleSourcePullProjectUpdated}
-        />
+        <Suspense fallback={null}>
+          <SourcePullModal
+            project={activeProject}
+            lang={lang}
+            appOrigin={siteMeta.appOrigin}
+            onClose={() => setShowSourcePullModal(false)}
+            onToast={showToast}
+            onUpdated={handleSourcePullProjectUpdated}
+          />
+        </Suspense>
       )}
 
       {/* ==================== QR Code Modal ==================== */}

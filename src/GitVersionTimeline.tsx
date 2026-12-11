@@ -154,6 +154,79 @@ export function renderDiffSummaryPills(
   );
 }
 
+const DIFF_CACHE_MAX_ENTRIES = 120;
+const HOVER_PREFETCH_DELAY_MS = 120;
+const SIDEBAR_IDLE_FALLBACK_MS = 180;
+
+const diffLruCache = new Map<string, VersionDiffPayload>();
+const diffInFlightRequests = new Map<string, Promise<VersionDiffPayload | null>>();
+
+export function makeVersionDiffCacheKey(
+  projectId: string,
+  versionNum: number,
+  versionCount: number
+): string {
+  return `${projectId}:${versionNum}:${versionCount}`;
+}
+
+function getCachedDiff(key: string): VersionDiffPayload | undefined {
+  const existing = diffLruCache.get(key);
+  if (!existing) return undefined;
+  // Refresh LRU recency
+  diffLruCache.delete(key);
+  diffLruCache.set(key, existing);
+  return existing;
+}
+
+function setCachedDiff(key: string, payload: VersionDiffPayload): void {
+  if (diffLruCache.has(key)) {
+    diffLruCache.delete(key);
+  }
+  diffLruCache.set(key, payload);
+  if (diffLruCache.size > DIFF_CACHE_MAX_ENTRIES) {
+    const oldestKey = diffLruCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      diffLruCache.delete(oldestKey);
+    }
+  }
+}
+
+let diffCacheGen = 0;
+
+export function clearVersionDiffCache(): void {
+  diffCacheGen += 1;
+  diffLruCache.clear();
+  diffInFlightRequests.clear();
+}
+
+export function prefetchVersionDiff(
+  projectId: string,
+  versionNum: number,
+  versionCount: number
+): void {
+  if (!projectId || !versionNum) return;
+  const key = makeVersionDiffCacheKey(projectId, versionNum, versionCount);
+  if (diffLruCache.has(key) || diffInFlightRequests.has(key)) return;
+  const gen = diffCacheGen;
+  const req = api
+    .getVersionDiff(projectId, versionNum)
+    .then(res => {
+      if (diffCacheGen !== gen) return null;
+      if (res?.diff) {
+        setCachedDiff(key, res.diff);
+        return res.diff;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (diffCacheGen === gen && diffInFlightRequests.get(key) === req) {
+        diffInFlightRequests.delete(key);
+      }
+    });
+  diffInFlightRequests.set(key, req);
+}
+
 export interface GitVersionTimelineProps {
   project: ProjectDetail;
   lang: Lang;
@@ -193,8 +266,8 @@ export function GitVersionTimeline({
     return project.currentVersion;
   });
 
-  // Diff cache keyed by `${project.id}:${versionNum}:${project.versions.length}`
-  const [diffCache, setDiffCache] = useState<Record<string, VersionDiffPayload>>({});
+  // Hoisted module-level LRU diff cache; local tick triggers re-render on cache fill
+  const [, setDiffCacheTick] = useState(0);
   const [diffLoading, setDiffLoading] = useState<Record<string, boolean>>({});
   const [diffError, setDiffError] = useState<Record<string, string>>({});
   const [filesExpanded, setFilesExpanded] = useState<Record<number, boolean>>({});
@@ -205,12 +278,26 @@ export function GitVersionTimeline({
   const [draftChangelog, setDraftChangelog] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
 
-  const inFlightRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const userSelectedRef = useRef(false);
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
   const activeProjectIdRef = useRef(project.id);
   activeProjectIdRef.current = project.id;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (hoverPrefetchTimerRef.current !== null) {
+        window.clearTimeout(hoverPrefetchTimerRef.current);
+        hoverPrefetchTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Sync expanded version when project changes or previewVersion changes externally
   useEffect(() => {
+    userSelectedRef.current = false;
     setExpandedVersion(previewVersion ?? project.currentVersion);
     setEditingVersion(null);
   }, [project.id, project.currentVersion]);
@@ -226,12 +313,49 @@ export function GitVersionTimeline({
   }, [previewVersion]);
 
   const makeCacheKey = (versionNum: number) =>
-    `${project.id}:${versionNum}:${project.versions.length}`;
+    makeVersionDiffCacheKey(project.id, versionNum, project.versions.length);
+
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+      hoverPrefetchTimerRef.current = null;
+    }
+  };
+
+  const scheduleHoverPrefetch = (versionNum: number) => {
+    cancelHoverPrefetch();
+    const key = makeCacheKey(versionNum);
+    if (diffLruCache.has(key) || diffInFlightRequests.has(key)) return;
+    const pid = project.id;
+    const vCount = project.versions.length;
+    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+      hoverPrefetchTimerRef.current = null;
+      prefetchVersionDiff(pid, versionNum, vCount);
+    }, HOVER_PREFETCH_DELAY_MS);
+  };
 
   const fetchDiff = async (versionNum: number, force = false) => {
     const key = makeCacheKey(versionNum);
-    if (!force && (diffCache[key] || inFlightRef.current.has(key))) return;
-    inFlightRef.current.add(key);
+    if (!force && getCachedDiff(key)) return;
+
+    const existingReq = !force ? diffInFlightRequests.get(key) : undefined;
+    if (existingReq) {
+      setDiffLoading(prev => (prev[key] ? prev : { ...prev, [key]: true }));
+      try {
+        const resolved = await existingReq;
+        if (!mountedRef.current) return;
+        if (resolved) {
+          setDiffCacheTick(n => n + 1);
+          return;
+        }
+      } finally {
+        if (mountedRef.current) {
+          setDiffLoading(prev => (prev[key] ? { ...prev, [key]: false } : prev));
+        }
+      }
+      if (getCachedDiff(key)) return;
+    }
+
     setDiffLoading(prev => ({ ...prev, [key]: true }));
     setDiffError(prev => {
       if (!(key in prev)) return prev;
@@ -239,26 +363,82 @@ export function GitVersionTimeline({
       delete next[key];
       return next;
     });
+
+    const gen = diffCacheGen;
+    const req = api
+      .getVersionDiff(project.id, versionNum)
+      .then(res => {
+        if (diffCacheGen !== gen) return null;
+        if (res?.diff) {
+          setCachedDiff(key, res.diff);
+          return res.diff;
+        }
+        return null;
+      })
+      .finally(() => {
+        if (diffCacheGen === gen && diffInFlightRequests.get(key) === req) {
+          diffInFlightRequests.delete(key);
+        }
+      });
+
+    diffInFlightRequests.set(key, req);
+
     try {
-      const res = await api.getVersionDiff(project.id, versionNum);
-      if (res?.diff) {
-        setDiffCache(prev => ({ ...prev, [key]: res.diff }));
+      const diff = await req;
+      if (!mountedRef.current) return;
+      if (diff) {
+        setDiffCacheTick(n => n + 1);
       }
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setDiffError(prev => ({ ...prev, [key]: err?.message || t.gitDiffError }));
     } finally {
-      inFlightRef.current.delete(key);
-      setDiffLoading(prev => ({ ...prev, [key]: false }));
+      if (mountedRef.current) {
+        setDiffLoading(prev => ({ ...prev, [key]: false }));
+      }
     }
   };
 
-  // Lazy-load diff whenever expandedVersion changes
+  // Lazy-load diff whenever expandedVersion changes; in sidebar mode defer initial fetch
+  // to browser idle time so it never competes with the live preview iframe asset burst.
   useEffect(() => {
     if (!expandedVersion) return;
     const matched = sortedVersions.find(v => v.versionNum === expandedVersion);
     if (!matched) return;
-    void fetchDiff(expandedVersion);
-  }, [expandedVersion, project.id, project.versions.length]);
+    const key = makeCacheKey(expandedVersion);
+    if (getCachedDiff(key)) return;
+
+    const shouldDefer = mode === 'sidebar' && !userSelectedRef.current;
+    if (!shouldDefer) {
+      void fetchDiff(expandedVersion);
+      return;
+    }
+
+    let cancelled = false;
+    const trigger = () => {
+      if (cancelled) return;
+      void fetchDiff(expandedVersion);
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: IdleRequestCallback, opts?: IdleRequestOptions) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(trigger, { timeout: 600 });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+
+    const timerId = window.setTimeout(trigger, SIDEBAR_IDLE_FALLBACK_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [expandedVersion, project.id, project.versions.length, mode]);
 
   const startEditCommit = (v: VersionItem) => {
     setEditingVersion(v.versionNum);
@@ -328,7 +508,7 @@ export function GitVersionTimeline({
           const isPreviewing = previewVersion === v.versionNum && !isHead;
           const isLast = idx === sortedVersions.length - 1;
           const key = makeCacheKey(v.versionNum);
-          const diff = diffCache[key];
+          const diff = getCachedDiff(key);
           const isLoadingDiff = Boolean(diffLoading[key]);
           const errDiff = diffError[key];
           const source = sourceChannelLabel(v.sourceChannel, lang);
@@ -365,12 +545,22 @@ export function GitVersionTimeline({
                   role="button"
                   tabIndex={0}
                   aria-expanded={isExpanded}
-                  onClick={() =>
-                    setExpandedVersion(prev => (prev === v.versionNum ? v.versionNum : v.versionNum))
-                  }
+                  onMouseEnter={() => {
+                    if (!isExpanded && !isPurged) {
+                      scheduleHoverPrefetch(v.versionNum);
+                    }
+                  }}
+                  onMouseLeave={cancelHoverPrefetch}
+                  onClick={() => {
+                    cancelHoverPrefetch();
+                    userSelectedRef.current = true;
+                    setExpandedVersion(prev => (prev === v.versionNum ? v.versionNum : v.versionNum));
+                  }}
                   onKeyDown={e => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
+                      cancelHoverPrefetch();
+                      userSelectedRef.current = true;
                       setExpandedVersion(v.versionNum);
                     }
                   }}

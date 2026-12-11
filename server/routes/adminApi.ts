@@ -18,6 +18,8 @@ import { resetShareKeyUsage } from '../sharePull';
 import { refreshRateLimits } from '../rateLimit';
 import { getUserEffectiveQuota, invalidateQuotaCache } from '../quotaService';
 import { AI_SCENE_KEYS, DbSession, getDb, isUserEmailConflict } from '../db';
+import { invalidateAllProjects, invalidateProject } from '../cache/projectCache';
+import { computeProjectPhysicalBytes, deleteVersionFiles } from '../storage/cas';
 import { getPermissionsForRole, hasPermission, Permission } from '../rbac';
 import { verifyPasswordAsync, httpOrigin, isValidEmail, maskEmail, maskPhone, normalizeEmail } from '../auth';
 
@@ -130,6 +132,10 @@ async function update(db: DbSession, table: string, id: string, fields: Row, col
   const keys = Object.keys(fields); if (!keys.length) fail(400,'没有可修改字段');
   const row = await db.get(`UPDATE ${table} SET ${keys.map(key => `${key}=?`).join(',')} WHERE ${column}=? RETURNING *`,[...Object.values(fields),id]);
   return row ?? fail(404,'记录不存在');
+}
+function invalidateAdminProject(project: Row) {
+  invalidateProject(project.id);
+  invalidateProject(project.slug);
 }
 function schemaFields(body: Row, keys: string[]) { return Object.fromEntries(Object.entries(select(body,keys)).map(([key,value]) => [snake(key),value])); }
 async function paginate(req: Req, db: DbSession, base: string, filters: Record<string,string>, search: string[], sort = 'created_at DESC') {
@@ -335,7 +341,7 @@ export function createAdminRouter(): express.Router {
 
   const userSelect=`SELECT u.id,u.phone,u.email,u.nickname,u.status,u.plan_code,u.plan_expires_at,u.ban_reason,u.banned_until,u.kyc_status,u.admin_note,u.last_login_at,u.last_login_ip_masked,u.created_at,u.deleted_at,u.quota_overrides_json,t.name plan_name,
     (SELECT COUNT(*) FROM projects WHERE owner_id=u.id AND deleted_at IS NULL) project_count,
-    (SELECT COALESCE(SUM(v.size_bytes),0) FROM project_versions v JOIN projects p ON p.id=v.project_id WHERE p.owner_id=u.id AND v.is_purged=FALSE) storage_bytes FROM users u LEFT JOIN plan_tiers t ON t.code=u.plan_code`;
+    (SELECT COALESCE(SUM(p.total_storage_bytes),0) FROM projects p WHERE p.owner_id=u.id) storage_bytes FROM users u LEFT JOIN plan_tiers t ON t.code=u.plan_code`;
   async function userItem(row:Row, req:Req) {
     const quota=await getUserEffectiveQuota(row.id);const {phone,email,quota_overrides_json,...safe}=row;
     const canReadPii=hasPermission(req.admin!.role,'user:kyc_read');
@@ -397,10 +403,10 @@ export function createAdminRouter(): express.Router {
     const type=choice(req.body.type,['temp','permanent']), id=req.params.id, why=text(reason(req)), until=type==='temp' ? time(req.body.bannedUntil) ?? Date.now()+3600000*number(req.body.durationHours ?? 24) : null;
     if (until !== null && until<=Date.now()) fail(400,'封禁到期时间无效');
     req.auditBefore=select(await rowBy(db,'users',id),['status','banned_until']);
-    const affectedProjects=await (await getDb()).transaction(async session => {
+    const affected=await (await getDb()).transaction(async session => {
       if (!await session.get('UPDATE users SET status=?,ban_reason=?,banned_until=?,token_version=token_version+1 WHERE id=? AND status=? RETURNING id',[type==='temp'?'banned_temp':'banned_permanent',why,until,id,res.locals.banStatus])) fail(409,'用户状态已变更');
-      return req.body.suspendProjects ? (await session.query("UPDATE projects SET status='suspended',suspend_reason=?,updated_at=? WHERE owner_id=? AND status='active' RETURNING id",[why,Date.now(),id])).length : 0;
-    });req.auditAfter={type,until,affectedProjects};return {ok:true,affectedProjects,user:await userDetail(db,id,req)};
+      return req.body.suspendProjects ? session.query("UPDATE projects SET status='suspended',suspend_reason=?,updated_at=? WHERE owner_id=? AND status='active' RETURNING id,slug",[why,Date.now(),id]) : [];
+    });affected.forEach(invalidateAdminProject);const affectedProjects=affected.length;req.auditAfter={type,until,affectedProjects};return {ok:true,affectedProjects,user:await userDetail(db,id,req)};
   },undefined,[permanent]);
   async function unban(req:Req,db:DbSession,id:string) {
     const before=await rowBy(db,'users',id);if (!['banned_temp','banned_permanent'].includes(before.status)) fail(409,'用户当前未封禁');
@@ -427,12 +433,12 @@ export function createAdminRouter(): express.Router {
     const id=req.params.id;req.auditBefore=select(await rowBy(db,'users',id),['status']);
     await (await getDb()).transaction(async session => {
       await session.run("UPDATE users SET deleted_at=?,status='deleted',token_version=token_version+1 WHERE id=?",[Date.now(),id]);
-      await session.run("UPDATE projects SET status='deleted',deleted_at=?,updated_at=? WHERE owner_id=? AND deleted_at IS NULL",[Date.now(),Date.now(),id]);
-    });invalidateQuotaCache(id);req.auditAfter={status:'deleted'};return {ok:true};
+      return session.query("UPDATE projects SET status='deleted',deleted_at=?,updated_at=? WHERE owner_id=? AND deleted_at IS NULL RETURNING id,slug",[Date.now(),Date.now(),id]);
+    }).then(rows => rows.forEach(invalidateAdminProject));invalidateQuotaCache(id);req.auditAfter={status:'deleted'};return {ok:true};
   },resource);
 
   const projectSelect=`SELECT p.id,p.name,p.slug,p.owner_id,p.status,p.suspend_reason,p.risk_level,p.current_version,p.total_views,p.passcode_enabled,p.watermark_enabled,p.hide_brand_badge,p.custom_domain,p.created_at,p.updated_at,p.last_visit_at,p.deleted_at,u.nickname owner_name,
-    (SELECT COUNT(*) FROM project_versions WHERE project_id=p.id AND is_purged=FALSE) version_count,(SELECT COALESCE(SUM(size_bytes),0) FROM project_versions WHERE project_id=p.id AND is_purged=FALSE) total_storage_bytes,
+    (SELECT COUNT(*) FROM project_versions WHERE project_id=p.id AND is_purged=FALSE) version_count,p.total_storage_bytes,
     (SELECT COUNT(*) FROM review_pins WHERE project_id=p.id AND deleted_at IS NULL) pin_count FROM projects p LEFT JOIN users u ON u.id=p.owner_id`;
   const projectItem=(row:Row) => ({...camel(row),versionCount:Number(row.version_count),totalStorageBytes:Number(row.total_storage_bytes),pinCount:Number(row.pin_count)});
   async function versions(db:DbSession,id:string) {return (await db.query('SELECT id,project_id,version_num,original_filename,entry_file,file_count,size_bytes,archive_sha256,is_purged,scan_status,scan_detail,changelog,created_at FROM project_versions WHERE project_id=? ORDER BY version_num DESC',[id])).map(camel);}
@@ -471,7 +477,7 @@ export function createAdminRouter(): express.Router {
     req.auditAfter={ownerId:owner.id};return {ok:true};
   });
   async function removeDir(projectId:string,storageDir?:string) {
-    if (!/^[\w-]+$/.test(projectId) || projectId === '_staging') fail(400,'存储标识无效');
+    if (!/^[\w-]+$/.test(projectId) || ['objects','_staging','.ingest','derivatives','backups'].includes(projectId.toLowerCase())) fail(400,'存储标识无效');
     const root=path.resolve(CONFIG.STORAGE_DIR,projectId);
     const target=storageDir===undefined ? root : path.resolve(storageDir);
     if (storageDir!==undefined && !target.startsWith(root+path.sep)) fail(409,'存储路径异常');
@@ -484,9 +490,9 @@ export function createAdminRouter(): express.Router {
   }
   operations.set('project:purge',async (id,payload) => (await getDb()).transaction(async session => {
     const project=await rowBy(session,'projects',id);if (project.slug!==payload.confirmSlug || project.status!=='deleted') fail(409,'请先移入回收站并确认项目短链');
-    for (const table of ['project_versions','review_pins','prd_documents','visit_logs','content_reports','content_appeals']) await session.run(`DELETE FROM ${table} WHERE project_id=?`,[id]);
-    await session.run('DELETE FROM projects WHERE id=?',[id]);await removeDir(id);return {ok:true};
-  }));
+    for (const table of ['version_files','project_wiki_pages','project_versions','review_pins','prd_documents','visit_logs','content_reports','content_appeals']) await session.run(`DELETE FROM ${table} WHERE project_id=?`,[id]);
+    await session.run('DELETE FROM projects WHERE id=?',[id]);await removeDir(id);return project;
+  }).then(project => {invalidateAdminProject(project);return {ok:true};}));
   route('post','/projects/:id/purge','project:purge','project:purge',async (req,db) => {
     const project=await rowBy(db,'projects',req.params.id);if (project.slug!==req.body.confirmSlug || project.status!=='deleted') fail(409,'请先移入回收站并确认项目短链');
     req.auditBefore=select(project,['id','slug','status']);return dual(req,db,'project:purge',project.id,{confirmSlug:project.slug});
@@ -497,9 +503,11 @@ export function createAdminRouter(): express.Router {
     const project=await session.get(`SELECT * FROM projects WHERE id=?${(await getDb()).engine==='postgres'?' FOR UPDATE':''}`,[version.project_id]) ?? fail(404,'项目不存在');
     if (version.version_num===project.current_version) fail(409,'当前版本不可清除');
     req.auditBefore=select(version,['id','size_bytes','is_purged']);await update(session,'project_versions',version.id,{is_purged:true});
-    await session.run('UPDATE projects SET total_storage_bytes=(SELECT COALESCE(SUM(size_bytes),0) FROM project_versions WHERE project_id=? AND is_purged=FALSE) WHERE id=?',[project.id,project.id]);
-    await removeDir(project.id,text(version.storage_dir,4096));req.auditAfter={isPurged:true};return {ok:true};
-  }),resource);
+    await deleteVersionFiles(session,project.id,version.version_num);
+    await session.run('DELETE FROM project_wiki_pages WHERE project_id=? AND version_num=?',[project.id,version.version_num]);
+    await session.run('UPDATE projects SET total_storage_bytes=?,updated_at=? WHERE id=?',[await computeProjectPhysicalBytes(session,project.id),Date.now(),project.id]);
+    await removeDir(project.id,text(version.storage_dir,4096));req.auditAfter={isPurged:true};return project;
+  }).then(project => {invalidateAdminProject(project);return {ok:true};}),resource);
   route('post','/projects/:id/safe-preview','project:read','project:safe_preview',async (req,db) => {
     const project=await rowBy(db,'projects',req.params.id), ticket=signTicket('safe-preview',{projectId:project.id,adminId:actor(req)});
     const safeOrigin = httpOrigin(isIsolatedPreviewOrigin() ? CONFIG.APP_ORIGIN : CONFIG.PREVIEW_ORIGIN);
@@ -538,6 +546,7 @@ export function createAdminRouter(): express.Router {
     const row=await rowBy(db,'review_pins',id);if (!deleted && row.deleted_at) fail(409,'批注已删除');
     await update(db,'review_pins',id,{is_hidden:hidden,moderation_status:deleted ? 'deleted' : hidden ? 'hidden' : 'visible',deleted_at:deleted ? Date.now() : null});
     await db.run('DELETE FROM project_wiki_pages WHERE project_id=?',[row.project_id]);
+    return row.project_id as string;
   }
   route('post','/reports/:id/resolve','report:resolve','report:resolve',async req => (await getDb()).transaction(async session => {
     const report=await rowBy(session,'content_reports',req.params.id), decision=choice(req.body.decision,['resolve','reject','suspend_project','hide_pin','delete_pin','takedown_451','dismiss']);
@@ -550,10 +559,11 @@ export function createAdminRouter(): express.Router {
       const suspendReason=decision==='takedown_451' ? `${text(req.body.clauseCode,128)}：${text(req.body.publicMessage,1000)}` : resolution;
       await update(session,'projects',projectId,{status:decision==='suspend_project'?'suspended':'takedown_451',suspend_reason:suspendReason,updated_at:Date.now()});
     }
-    if (decision==='hide_pin' || decision==='delete_pin') {need(req,decision==='hide_pin'?'pin:moderate':'pin:delete');if (report.target_type!=='pin') fail(400,'举报目标不是批注');await moderatePin(session,report.target_id,decision==='delete_pin',true);}
+    let pinProjectId: string | undefined;
+    if (decision==='hide_pin' || decision==='delete_pin') {need(req,decision==='hide_pin'?'pin:moderate':'pin:delete');if (report.target_type!=='pin') fail(400,'举报目标不是批注');pinProjectId=await moderatePin(session,report.target_id,decision==='delete_pin',true);}
     if (req.body.addHashToBlacklist) await hashBlacklist(session,projectId,req,decision==='takedown_451');
-    req.auditBefore=select(report,['status','resolution']);req.auditAfter={decision,resolution};return {ok:true,report:camel(updated)};
-  }),undefined,[(req:Req,res,next) => {
+    req.auditBefore=select(report,['status','resolution']);req.auditAfter={decision,resolution};return {pinProjectId,report:camel(updated)};
+  }).then(({pinProjectId,report}) => {if (pinProjectId) invalidateProject(pinProjectId);return {ok:true,report};}),undefined,[(req:Req,res,next) => {
     if (req.body.decision!=='takedown_451') return next();
     return auth.requireAdminPermission('content:takedown_451')(req,res,err => err ? next(err) : auth.requireAdminStepUp('content:takedown_451',req => req.params.id)(req,res,next));
   }]);
@@ -576,7 +586,7 @@ export function createAdminRouter(): express.Router {
   }),resource);
   for (const verb of ['hide','delete'] as const) route('post',`/pins/:pinId/${verb}`,verb==='hide'?'pin:moderate':'pin:delete',`pin:${verb}`,async (req,db) => {
     if (verb==='hide' && typeof req.body.hidden!=='boolean') fail(400,'隐藏状态无效');req.auditBefore=select(await rowBy(db,'review_pins',req.params.pinId),['is_hidden','deleted_at','moderation_status']);
-    await moderatePin(db,req.params.pinId,verb==='delete',verb==='delete'||req.body.hidden);req.auditAfter={hidden:req.body.hidden,deleted:verb==='delete'};return {ok:true};
+    invalidateProject(await moderatePin(db,req.params.pinId,verb==='delete',verb==='delete'||req.body.hidden));req.auditAfter={hidden:req.body.hidden,deleted:verb==='delete'};return {ok:true};
   });
 
   const source=(value:string) => value==='floor'?'safety_floor':value;
@@ -936,8 +946,9 @@ export function createAdminRouter(): express.Router {
     await rowBy(db,'ops_backups',id);return dual(req,db,'op:restore',id,{});
   },req => req.body.backupId);
   route('post','/ops/cache/flush','op:cache_flush','op:cache_flush',async (req,db) => {
+    invalidateAllProjects();
     configs.flushCache(); models.flushModelPlans(); resetAiCircuits(); invalidateQuotaCache(); invalidateRiskBlacklist();
-    if ((await getDb()).engine==='postgres') await db.run("SELECT pg_notify('lingo_configs','0')");
+    if ((await getDb()).engine==='postgres') await db.run("SELECT pg_notify('lingo_configs','0'), pg_notify('lingo_projects','')");
     await refreshRateLimits(); return req.auditAfter={ok:true,clearedAt:nowIso()};
   });
   route('get','/ops/jobs','op:job_rerun','op:job_list',async () => ({items:await ops.listOpsJobs()}));

@@ -373,11 +373,23 @@ async function contextAndQuotaTests(baseUrl:string, projectId:string, cookie:str
   const projectVersion = await db.get('SELECT storage_dir,entry_file FROM project_versions WHERE project_id=? ORDER BY version_num DESC LIMIT 1',[projectId]);
   const fixture = path.join(projectVersion!.storage_dir,projectVersion!.entry_file);
   const originalHtml = fs.readFileSync(fixture);
+  const {objectPath} = await import('./storage/cas');
+  const fixtureHash = (await import('crypto')).createHash('sha256').update(originalHtml).digest('hex');
+  const originalLink = `${fixture}.fixture-original`;
+  const fixtureTmp = `${fixture}.fixture-tmp`;
+  if (CONFIG.CAS_DEDUP_ENABLED) {
+    const object = fs.statSync(objectPath(fixtureHash));
+    const published = fs.statSync(fixture);
+    assert.deepStrictEqual([published.dev,published.ino],[object.dev,object.ino]);
+  }
+  fs.linkSync(fixture,originalLink);
   const originalFetch = global.fetch;
   const oldKey = CONFIG.LLM_API_KEY;
   const captured:any[] = [];
   try {
-    fs.writeFileSync(fixture,'<title>额度回归</title><main>'+'额度'.repeat(2000)+'</main>');
+    fs.writeFileSync(fixtureTmp,'<title>额度回归</title><main>'+'额度'.repeat(2000)+'</main>');
+    fs.renameSync(fixtureTmp,fixture);
+    if (CONFIG.CAS_DEDUP_ENABLED) assert.deepStrictEqual(fs.readFileSync(objectPath(fixtureHash)),originalHtml);
     CONFIG.LLM_API_KEY = 'isolated-test-key';
     global.fetch = async (url,options) => {
       if (String(url).startsWith(baseUrl+'/')) return originalFetch(url,options);
@@ -412,7 +424,12 @@ async function contextAndQuotaTests(baseUrl:string, projectId:string, cookie:str
     assert.match(full.markdownEn,/Select the payment option/);
     assert.doesNotMatch(full.markdownZh,/<!-- en -->|Select the payment option/);
     assert.match(full.markdownZh,/## 验收/);
-  } finally { global.fetch = originalFetch; CONFIG.LLM_API_KEY = oldKey; fs.writeFileSync(fixture,originalHtml); }
+  } finally {
+    global.fetch = originalFetch; CONFIG.LLM_API_KEY = oldKey;
+    fs.rmSync(fixtureTmp,{force:true});
+    fs.renameSync(originalLink,fixture);
+    fs.rmSync(originalLink,{force:true});
+  }
 }
 
 async function getProjectDetail(baseUrl: string, projectId: string, cookie: string) {
@@ -916,7 +933,11 @@ async function runE2E() {
     assert.deepStrictEqual([edited.commitTitle,edited.changelog,edited.diffSummary],['修订标题','修订说明\n第二行',forward.summary]);
     await wikiDb.run('UPDATE project_versions SET file_manifest_json=NULL,diff_json=NULL,manifest_sha256=NULL,parent_version_num=NULL WHERE project_id=? AND version_num=2',[project.id]);
     const detail = await fetch(`${baseUrl}/api/projects/${project.id}`,{headers:ownerHeaders});
-    assert.strictEqual(((await detail.json()) as any).project.versions[0].diffSummary,null);
+    assert.strictEqual(detail.status,200);
+    const versions = ((await detail.json()) as any).project.versions;
+    assert.strictEqual(versions[0].diffSummary,null);
+    assert.ok(versions.find((version:any) => version.versionNum === 1)?.diffSummary);
+    assert.deepStrictEqual(await wikiDb.get('SELECT diff_json FROM project_versions WHERE project_id=? AND version_num=1',[project.id]),{diff_json:null});
     await wikiDb.run("INSERT INTO system_configs(config_key,value_text,value_type,updated_at) VALUES('site.maintenance_enabled','true','boolean',?)",[Date.now()]);
     flushCache();
     try {

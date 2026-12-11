@@ -28,6 +28,7 @@ const DRAG_THRESHOLD = 6;
 const MAX_OFFSET = 2000;
 const VIEWPORT_STORAGE_PREFIX = 'lingo_panorama_vp:';
 const VIEWPORT_DEBOUNCE_MS = 280;
+const WHEEL_SETTLE_MS = 160;
 
 function sanitizeViewport(raw: unknown): PanoramaViewport | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -363,6 +364,12 @@ export function PanoramaGraph({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
+  const zoomLabelRef = useRef<HTMLSpanElement | null>(null);
+  const zoomOutBtnRef = useRef<HTMLButtonElement | null>(null);
+  const zoomInBtnRef = useRef<HTMLButtonElement | null>(null);
+  const transformRafRef = useRef<number | null>(null);
+  const wheelSettleTimerRef = useRef<number | null>(null);
+  const gestureActiveRef = useRef(false);
   const transformRef = useRef(
     initialRestoredViewport
       ? { scale: initialRestoredViewport.scale, x: initialRestoredViewport.x, y: initialRestoredViewport.y }
@@ -847,7 +854,22 @@ export function PanoramaGraph({
       }
 
       if (pointerDragRef.current) {
+        const hadMoved = pointerDragRef.current.moved;
         pointerDragRef.current = null;
+        if (hadMoved) {
+          if (transformRafRef.current !== null) {
+            window.cancelAnimationFrame(transformRafRef.current);
+            transformRafRef.current = null;
+          }
+          gestureActiveRef.current = false;
+          const cur = transformRef.current;
+          setScale(prev => (Math.abs(prev - cur.scale) < 1e-6 ? prev : cur.scale));
+          setPan(prev =>
+            Math.abs(prev.x - cur.x) < 0.01 && Math.abs(prev.y - cur.y) < 0.01
+              ? prev
+              : { x: cur.x, y: cur.y }
+          );
+        }
         setIsDragging(false);
       }
 
@@ -898,6 +920,10 @@ export function PanoramaGraph({
   }, []);
 
   const clearPendingViewportSave = useCallback(() => {
+    if (wheelSettleTimerRef.current !== null) {
+      window.clearTimeout(wheelSettleTimerRef.current);
+      wheelSettleTimerRef.current = null;
+    }
     if (viewportSaveTimerRef.current !== null) {
       window.clearTimeout(viewportSaveTimerRef.current);
       viewportSaveTimerRef.current = null;
@@ -925,15 +951,37 @@ export function PanoramaGraph({
   );
 
   const flushPendingViewportSave = useCallback(() => {
+    let hadPendingWheel = false;
+    if (wheelSettleTimerRef.current !== null) {
+      window.clearTimeout(wheelSettleTimerRef.current);
+      wheelSettleTimerRef.current = null;
+      hadPendingWheel = true;
+    }
     if (viewportSaveTimerRef.current !== null) {
       window.clearTimeout(viewportSaveTimerRef.current);
       viewportSaveTimerRef.current = null;
     }
     const pending = pendingViewportSaveRef.current;
     pendingViewportSaveRef.current = null;
-    if (!pending) return;
-    writeCachedViewport(pending.layoutKey, pending.viewport);
-    pending.saveFn?.(pending.viewport);
+    const activeLayoutKey = effectiveLayoutKeyRef.current;
+    // If a newer wheel or pointer gesture is active for the current layout, prefer its live transform
+    // over an older queued debounce snapshot so a stale save can never overwrite a newer gesture.
+    if (hadPendingWheel || gestureActiveRef.current) {
+      const liveCur = sanitizeViewport(transformRef.current);
+      if (pending && pending.layoutKey !== activeLayoutKey) {
+        writeCachedViewport(pending.layoutKey, pending.viewport);
+        pending.saveFn?.(pending.viewport);
+      }
+      if (liveCur) {
+        writeCachedViewport(activeLayoutKey, liveCur);
+        onSaveViewportRef.current?.(liveCur);
+      }
+      return;
+    }
+    if (pending) {
+      writeCachedViewport(pending.layoutKey, pending.viewport);
+      pending.saveFn?.(pending.viewport);
+    }
   }, []);
 
   const scheduleViewportSave = useCallback(
@@ -959,11 +1007,75 @@ export function PanoramaGraph({
     [flushPendingViewportSave]
   );
 
+  const cancelTransformRaf = useCallback(() => {
+    if (transformRafRef.current !== null) {
+      window.cancelAnimationFrame(transformRafRef.current);
+      transformRafRef.current = null;
+    }
+  }, []);
+
+  const cancelWheelSettle = useCallback(() => {
+    if (wheelSettleTimerRef.current !== null) {
+      window.clearTimeout(wheelSettleTimerRef.current);
+      wheelSettleTimerRef.current = null;
+    }
+  }, []);
+
+  const writeTransformToDom = useCallback((sc: number, x: number, y: number) => {
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      stageEl.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${sc})`;
+      const lowZoom = sc < 0.48;
+      stageEl.classList.toggle('is-low-zoom', lowZoom);
+      viewportRef.current?.classList.toggle('is-low-zoom', lowZoom);
+    }
+    if (zoomLabelRef.current) {
+      zoomLabelRef.current.textContent = `${Math.round(sc * 100)}%`;
+    }
+    if (zoomOutBtnRef.current) {
+      zoomOutBtnRef.current.disabled = sc <= MIN_SCALE + 0.001;
+    }
+    if (zoomInBtnRef.current) {
+      zoomInBtnRef.current.disabled = sc >= MAX_SCALE - 0.001;
+    }
+  }, []);
+
+  const scheduleTransformDomWrite = useCallback(
+    (nextScale: number, nextX: number, nextY: number) => {
+      const clampedScale = clamp(nextScale, MIN_SCALE, MAX_SCALE);
+      transformRef.current = { scale: clampedScale, x: nextX, y: nextY };
+      gestureActiveRef.current = true;
+      if (transformRafRef.current === null) {
+        transformRafRef.current = window.requestAnimationFrame(() => {
+          transformRafRef.current = null;
+          const cur = transformRef.current;
+          writeTransformToDom(cur.scale, cur.x, cur.y);
+        });
+      }
+    },
+    [writeTransformToDom]
+  );
+
+  const commitTransformState = useCallback(() => {
+    cancelTransformRaf();
+    gestureActiveRef.current = false;
+    const { scale: curScale, x: curX, y: curY } = transformRef.current;
+    writeTransformToDom(curScale, curX, curY);
+    setScale(prev => (Math.abs(prev - curScale) < 1e-6 ? prev : curScale));
+    setPan(prev =>
+      Math.abs(prev.x - curX) < 0.01 && Math.abs(prev.y - curY) < 0.01
+        ? prev
+        : { x: curX, y: curY }
+    );
+  }, [cancelTransformRaf, writeTransformToDom]);
+
   useEffect(() => {
     registerFlushViewport?.(flushPendingViewportSave);
     return () => {
       registerFlushViewport?.(null);
       flushPendingViewportSave();
+      cancelTransformRaf();
+      cancelWheelSettle();
       cancelActiveCardDrag(false);
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
@@ -972,7 +1084,13 @@ export function PanoramaGraph({
         window.cancelAnimationFrame(fitRafRef.current);
       }
     };
-  }, [cancelActiveCardDrag, flushPendingViewportSave, registerFlushViewport]);
+  }, [
+    cancelActiveCardDrag,
+    cancelTransformRaf,
+    cancelWheelSettle,
+    flushPendingViewportSave,
+    registerFlushViewport
+  ]);
 
   // Escape rolls back an active mouse/pen/touch card drag to its starting offset
   useEffect(() => {
@@ -1003,13 +1121,17 @@ export function PanoramaGraph({
 
   const applyTransform = useCallback(
     (nextScale: number, nextX: number, nextY: number, animate = false) => {
+      cancelTransformRaf();
+      cancelWheelSettle();
+      gestureActiveRef.current = false;
       triggerAnimate(animate);
       const clampedScale = clamp(nextScale, MIN_SCALE, MAX_SCALE);
       transformRef.current = { scale: clampedScale, x: nextX, y: nextY };
+      writeTransformToDom(clampedScale, nextX, nextY);
       setScale(clampedScale);
       setPan({ x: nextX, y: nextY });
     },
-    [triggerAnimate]
+    [cancelTransformRaf, cancelWheelSettle, triggerAnimate, writeTransformToDom]
   );
 
   const clampPan = useCallback((px: number, py: number, sc: number, vw: number, vh: number) => {
@@ -1139,7 +1261,7 @@ export function PanoramaGraph({
   );
 
   const zoomAt = useCallback(
-    (targetScale: number, focalX: number, focalY: number) => {
+    (targetScale: number, focalX: number, focalY: number, interactive = false) => {
       const el = viewportRef.current;
       if (!el) return;
       const vw = el.clientWidth;
@@ -1161,10 +1283,36 @@ export function PanoramaGraph({
       cancelScheduledFit();
       userGesturedRef.current = true;
       userInteractedRef.current = true;
-      applyTransform(nextScale, clamped.x, clamped.y, false);
-      scheduleViewportSave({ x: clamped.x, y: clamped.y, scale: nextScale });
+
+      if (interactive) {
+        triggerAnimate(false);
+        if (viewportSaveTimerRef.current !== null) {
+          window.clearTimeout(viewportSaveTimerRef.current);
+          viewportSaveTimerRef.current = null;
+        }
+        scheduleTransformDomWrite(nextScale, clamped.x, clamped.y);
+        cancelWheelSettle();
+        wheelSettleTimerRef.current = window.setTimeout(() => {
+          wheelSettleTimerRef.current = null;
+          commitTransformState();
+          const cur = transformRef.current;
+          scheduleViewportSave({ x: cur.x, y: cur.y, scale: cur.scale });
+        }, WHEEL_SETTLE_MS);
+      } else {
+        applyTransform(nextScale, clamped.x, clamped.y, false);
+        scheduleViewportSave({ x: clamped.x, y: clamped.y, scale: nextScale });
+      }
     },
-    [applyTransform, cancelScheduledFit, clampPan, scheduleViewportSave, triggerAnimate]
+    [
+      applyTransform,
+      cancelScheduledFit,
+      cancelWheelSettle,
+      clampPan,
+      commitTransformState,
+      scheduleTransformDomWrite,
+      scheduleViewportSave,
+      triggerAnimate
+    ]
   );
 
   const stepZoom = useCallback(
@@ -1485,6 +1633,9 @@ export function PanoramaGraph({
         const hadMoved =
           touchState.mode === 'pinch' || (touchState.mode === 'pan' && touchState.moved);
         touchState = { mode: 'idle' };
+        if (hadMoved) {
+          commitTransformState();
+        }
         setIsDragging(false);
         return hadMoved;
       }
@@ -1603,6 +1754,8 @@ export function PanoramaGraph({
           touchState.moved = true;
           suppressClickRef.current = true;
           userInteractedRef.current = true;
+          cancelWheelSettle();
+          triggerAnimate(false);
           setIsDragging(true);
         }
         if (touchState.moved) {
@@ -1615,7 +1768,7 @@ export function PanoramaGraph({
             el.clientWidth,
             el.clientHeight
           );
-          applyTransform(curScale, clamped.x, clamped.y, false);
+          scheduleTransformDomWrite(curScale, clamped.x, clamped.y);
         }
       } else if (e.touches.length >= 2) {
         e.preventDefault();
@@ -1628,6 +1781,8 @@ export function PanoramaGraph({
           }
           suppressClickRef.current = true;
           userInteractedRef.current = true;
+          cancelWheelSettle();
+          triggerAnimate(false);
           setIsDragging(true);
           touchState = {
             mode: 'pinch',
@@ -1651,7 +1806,7 @@ export function PanoramaGraph({
         const rawX = mid.x - gx * nextScale;
         const rawY = mid.y - gy * nextScale;
         const clamped = clampPan(rawX, rawY, nextScale, el.clientWidth, el.clientHeight);
-        applyTransform(nextScale, clamped.x, clamped.y, false);
+        scheduleTransformDomWrite(nextScale, clamped.x, clamped.y);
       }
     };
 
@@ -1709,6 +1864,7 @@ export function PanoramaGraph({
         touchState = { mode: 'idle' };
         setIsDragging(false);
         if (hadGesture) {
+          commitTransformState();
           scheduleClearSuppressClick();
           const cur = transformRef.current;
           commitViewportSave({ x: cur.x, y: cur.y, scale: cur.scale });
@@ -1732,6 +1888,7 @@ export function PanoramaGraph({
       touchState = { mode: 'idle' };
       setIsDragging(false);
       if (hadGesture) {
+        commitTransformState();
         scheduleClearSuppressClick();
       }
     };
@@ -1743,12 +1900,16 @@ export function PanoramaGraph({
       else if (e.deltaMode === 2) dy *= el.clientHeight || 600; // DOM_DELTA_PAGE
       if (!Number.isFinite(dy) || dy === 0) return;
       e.preventDefault();
-      triggerAnimate(false);
       dy = Math.max(-180, Math.min(180, dy));
       const sensitivity = e.ctrlKey || e.metaKey ? 0.0055 : 0.0018;
       const factor = Math.exp(-dy * sensitivity);
       const rect = el.getBoundingClientRect();
-      zoomAt(transformRef.current.scale * factor, e.clientX - rect.left, e.clientY - rect.top);
+      zoomAt(
+        transformRef.current.scale * factor,
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        true
+      );
     };
 
     el.addEventListener('touchstart', onTouchStart, { passive: false });
@@ -1768,13 +1929,15 @@ export function PanoramaGraph({
       el.removeEventListener('wheel', onWheel);
     };
   }, [
-    applyTransform,
     cancelScheduledFit,
+    cancelWheelSettle,
     clampPan,
     commitDraggedCardOffset,
+    commitTransformState,
     commitViewportSave,
     reconcilePendingInitialOffsets,
     scheduleClearSuppressClick,
+    scheduleTransformDomWrite,
     setCardOffsetImmediate,
     triggerAnimate,
     zoomAt
@@ -1938,6 +2101,8 @@ export function PanoramaGraph({
       drag.moved = true;
       suppressClickRef.current = true;
       cancelScheduledFit();
+      cancelWheelSettle();
+      triggerAnimate(false);
       userGesturedRef.current = true;
       userInteractedRef.current = true;
       setIsDragging(true);
@@ -1958,7 +2123,7 @@ export function PanoramaGraph({
         el.clientWidth,
         el.clientHeight
       );
-      applyTransform(curScale, clamped.x, clamped.y, false);
+      scheduleTransformDomWrite(curScale, clamped.x, clamped.y);
     }
   };
 
@@ -1971,6 +2136,7 @@ export function PanoramaGraph({
     pointerDragRef.current = null;
     setIsDragging(false);
     if (moved) {
+      commitTransformState();
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -2185,7 +2351,10 @@ export function PanoramaGraph({
     );
   });
 
-  const isLowZoom = scale < 0.48;
+  const renderScale = gestureActiveRef.current ? transformRef.current.scale : scale;
+  const renderPanX = gestureActiveRef.current ? transformRef.current.x : pan.x;
+  const renderPanY = gestureActiveRef.current ? transformRef.current.y : pan.y;
+  const isLowZoom = renderScale < 0.48;
 
   return (
     <div className="lg-flow-wrap">
@@ -2234,20 +2403,24 @@ export function PanoramaGraph({
               </>
             )}
             <button
+              ref={zoomOutBtnRef}
               type="button"
               className="lg-flow-zoom-btn"
               aria-label={t.flowZoomOut}
-              disabled={scale <= MIN_SCALE + 0.001}
+              disabled={renderScale <= MIN_SCALE + 0.001}
               onClick={() => stepZoom(-0.15)}
             >
               −
             </button>
-            <span className="lg-flow-zoom-pct">{Math.round(scale * 100)}%</span>
+            <span ref={zoomLabelRef} className="lg-flow-zoom-pct">
+              {Math.round(renderScale * 100)}%
+            </span>
             <button
+              ref={zoomInBtnRef}
               type="button"
               className="lg-flow-zoom-btn"
               aria-label={t.flowZoomIn}
-              disabled={scale >= MAX_SCALE - 0.001}
+              disabled={renderScale >= MAX_SCALE - 0.001}
               onClick={() => stepZoom(0.15)}
             >
               +
@@ -2271,7 +2444,7 @@ export function PanoramaGraph({
           style={{
             width: layout.width,
             height: layout.height,
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`
+            transform: `translate3d(${renderPanX}px, ${renderPanY}px, 0) scale(${renderScale})`
           }}
         >
           <svg

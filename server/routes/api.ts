@@ -20,6 +20,10 @@ import { authenticateShareProject, generateShareKey, resetShareKeyUsage, shareFa
 import { createTokenRouter } from './tokens';
 import { createMcpKitRouter } from '../mcpKit';
 import { DbAdapter, getDb, isUserEmailConflict } from '../db';
+import { invalidateProject } from '../cache/projectCache';
+import { packJson, unpackJson } from '../jsonColumn';
+import { computeOwnerPhysicalBytes, deleteVersionFiles } from '../storage/cas';
+import { etagMatches } from '../gateway/preparedAssets';
 import { finishPush, ownedVersion, storedFiles, storedZip, withHeavySlot } from '../mcpTools';
 import {
   AuthedRequest,
@@ -252,6 +256,7 @@ async function getUserQuota(db: DbAdapter, user: AuthUser) {
   const maxUploadMb = effective.maxUploadBytes / 2**20;
   return {
     used: Number(row?.used ?? 0),
+    usedProjects: Number(row?.used ?? 0), usedStorageBytes: await computeOwnerPhysicalBytes(db,user.id),
     limit,
     maxUploadMb
   };
@@ -338,8 +343,7 @@ function toPinAnalyzeSnapshot(row: any) {
 
 async function visiblePrdRules(db:DbAdapter, projectId:string, json?:string):Promise<PrdRule[]> {
   if (!json) return [];
-  let rules:PrdRule[];
-  try { rules=JSON.parse(json); } catch { return []; }
+  const rules=unpackJson<PrdRule[]>(json,[]);
   if (!Array.isArray(rules)) return [];
   const pinRule=(rule:PrdRule) => typeof rule?.id==='string' && rule.id.startsWith('rule-pin-');
   if (!rules.some(pinRule)) return rules;
@@ -374,7 +378,7 @@ async function analyzePinById(
   const prdRow = await db.get<any>(`SELECT rules_json FROM prd_documents WHERE project_id = ?`, [
     project.id
   ]);
-  const domDigest: PageDomDigest[] = verRow ? JSON.parse(verRow.dom_digest_json) : [];
+  const domDigest = unpackJson<PageDomDigest[]>(verRow?.dom_digest_json, []);
   const prdRules = await visiblePrdRules(db,project.id,prdRow?.rules_json);
   const existing = await db.query<any>(
     `SELECT pin_index, page_path, author_name, content FROM review_pins
@@ -437,8 +441,8 @@ async function loadProjectReviewContext(db: DbAdapter, project: any) {
     [project.id]
   );
   return {
-    panorama: ensurePanorama(verRow?.panorama_json ?? { nodes: [], edges: [] }, verRow?.entry_file || 'index.html'),
-    domDigest: verRow ? JSON.parse(verRow.dom_digest_json) : [],
+    panorama: ensurePanorama(unpackJson(verRow?.panorama_json, {}), verRow?.entry_file || 'index.html'),
+    domDigest: unpackJson<PageDomDigest[]>(verRow?.dom_digest_json, []),
     prdRules: await visiblePrdRules(db,project.id,prdRow?.rules_json),
     pins,
     storageDir: verRow?.storage_dir,
@@ -446,19 +450,18 @@ async function loadProjectReviewContext(db: DbAdapter, project: any) {
   };
 }
 
-async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: AuthedRequest, res?: Response) {
+async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: AuthedRequest, res?: Response, claimWithDom = false) {
   if (res) {
     grantOwnerPreviewCookie(res, projectRow.id, projectRow.passcode);
   }
-  const versions = await db.query<any>(
+  const include = String(req.query.include ?? '').split(',').map(name => name.trim());
+  const includeDom = claimWithDom || include.includes('dom');
+  const includeAnalytics = include.includes('analytics');
+  const [versions, pins, prdRow, visits] = await Promise.all([db.query<any>(
     `SELECT ${timelineColumns}
      FROM project_versions WHERE project_id = ? AND is_purged = FALSE ORDER BY version_num DESC`,
     [projectRow.id]
-  );
-  const selected = versions.find(v => v.version_num === projectRow.current_version) || versions[0];
-  const currentVer = selected && await db.get('SELECT entry_file,panorama_json,dom_digest_json FROM project_versions WHERE project_id=? AND version_num=?',[projectRow.id,selected.version_num]);
-
-  const pins = await db.query<any>(
+  ), db.query<any>(
     `SELECT id, version_num, pin_index, page_path, x_percent, y_percent,
             anchor_selector, anchor_offset_x, anchor_offset_y, anchor_text, route_key,
             author_name, content, status,
@@ -466,17 +469,15 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
             owner_seen_at, created_at
      FROM review_pins WHERE project_id = ? AND is_hidden = FALSE AND deleted_at IS NULL ORDER BY pin_index ASC`,
     [projectRow.id]
-  );
-
-  const prdRow = await db.get<any>(
+  ), db.get<any>(
     `SELECT * FROM prd_documents WHERE project_id = ?`,
     [projectRow.id]
-  );
-
-  const visits = await db.query<any>(
+  ), includeAnalytics ? db.query<any>(
     `SELECT device_type, duration_sec, visited_at FROM visit_logs WHERE project_id = ? ORDER BY visited_at DESC LIMIT 200`,
     [projectRow.id]
-  );
+  ) : []]);
+  const selected = versions.find(v => v.version_num === projectRow.current_version) || versions[0];
+  const currentVer = selected && await db.get(`SELECT entry_file,panorama_json${includeDom ? ',dom_digest_json' : ''} FROM project_versions WHERE project_id=? AND version_num=?`,[projectRow.id,selected.version_num]);
 
   const mobileVisits = visits.filter(v => v.device_type === 'mobile').length;
   const avgDurationSec =
@@ -486,7 +487,7 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
 
   const baseUrl = resolveBaseUrl(req);
   const entryFile = currentVer?.entry_file || 'index.html';
-  const panorama = currentVer ? ensurePanorama(currentVer.panorama_json, entryFile) : ensurePanorama({}, entryFile);
+  const panorama = ensurePanorama(unpackJson(currentVer?.panorama_json, {}), entryFile);
 
   return {
     id: projectRow.id,
@@ -515,7 +516,7 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
     updatedAt: projectRow.updated_at,
     versions: versions.map(versionDetails),
     panorama,
-    domDigest: currentVer ? JSON.parse(currentVer.dom_digest_json) : [],
+    ...(includeDom ? {domDigest:unpackJson<PageDomDigest[]>(currentVer?.dom_digest_json, [])} : {}),
     unreadPins: pins.filter(p => !p.owner_seen_at && p.status === 'open').length,
     pins: pins.map(mapPinRow),
     prd: prdRow
@@ -526,12 +527,12 @@ async function buildFullProjectPayload(db: DbAdapter, projectRow: any, req: Auth
           updatedAt: prdRow.updated_at
         }
       : { basedOnVersion: projectRow.current_version, title: projectRow.name, rules: [], updatedAt: Date.now() },
-    analytics: {
+    ...(includeAnalytics ? {analytics: {
       totalViews: projectRow.total_views,
       recentSessions: visits.length,
       mobileRatio: visits.length > 0 ? Math.round((mobileVisits / visits.length) * 100) : 0,
       avgDurationSec
-    }
+    }} : {})
   };
 }
 
@@ -550,6 +551,7 @@ async function handleIncomingPackage(
     const input={user:req.user,originalFilename,targetProjectId,changelog,commitTitle,sourceChannel,preferredName};
     const outcome = typeof source==='string' ? await publishPrototypeFile({...input,filePath:source}).finally(()=>fs.promises.rm(source,{force:true})) : await publishPrototypeBuffer({...input,buffer:source});
     if (outcome.requiresAuth) return res.json({...outcome,...skipReport(outcome.summary)});
+    invalidateProject(outcome.project.id);
     await outcome.finalizePrd();
     const db = await getDb();
     const project = await buildFullProjectPayload(db, await db.get('SELECT * FROM projects WHERE id=?',[outcome.project.id]), req, res);
@@ -593,7 +595,8 @@ async function respondWithSession(db: DbAdapter, user: LoginUser & { password_ha
       const project = await claimStagingIntoProject(db, user, stagingToken);
       if (project) {
         (req as AuthedRequest).user = user;
-        claimedProject = await buildFullProjectPayload(db, project, req, res);
+        invalidateProject(project.id);
+        claimedProject = await buildFullProjectPayload(db, project, req, res, true);
       }
     } catch (error) {
       claimError = error instanceof Error && /^[A-Z0-9_]{2,64}$/.test(error.message) ? error.message : 'CLAIM_FAILED';
@@ -894,6 +897,7 @@ apiRouter.post('/projects/claim', requireAuth, async (req: AuthedRequest, res) =
     if (!projRow) {
       return res.status(404).json({ error: 'STAGING_EXPIRED', message: '暂存原型包已过期或已被认领' });
     }
+    invalidateProject(projRow.id);
     const payload = await buildFullProjectPayload(db, projRow, req, res);
     const quota = await getUserQuota(db, req.user!);
     return res.json({ ok: true, project: payload, quota });
@@ -903,10 +907,17 @@ apiRouter.post('/projects/claim', requireAuth, async (req: AuthedRequest, res) =
   }
 });
 
+function matchesEtag(req: Request, res: Response, parts: unknown[]): boolean {
+  const tag = '"' + crypto.createHash('sha256').update(JSON.stringify(parts)).digest('base64url') + '"';
+  res.set('ETag', tag);
+  return etagMatches(req.get('If-None-Match'),tag);
+}
+
 apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
   const db = await getDb();
   const rows = await db.query<any>(
-    `SELECT p.*, v.entry_file AS version_entry_file, v.panorama_json AS version_panorama_json,
+    `SELECT p.*, v.entry_file AS version_entry_file, v.page_count, v.requirement_count, v.requirements_brief_json, v.diff_summary_json,
+            CASE WHEN v.page_count IS NULL THEN v.panorama_json END AS version_panorama_json,
             v.commit_title,v.changelog,v.version_num,v.source_channel,v.created_at AS latest_version_at,
             (SELECT COUNT(*) FROM project_versions pv WHERE pv.project_id=p.id AND pv.is_purged=FALSE) AS version_count,
             (SELECT COUNT(*) FROM review_pins r
@@ -919,12 +930,16 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
   );
   const baseUrl = resolveBaseUrl(req);
   const quota = await getUserQuota(db, req.user!);
-
-  res.json({
+  res.set('Cache-Control','private, no-cache');
+  if (matchesEtag(req,res,[req.user!.id,baseUrl,quota,rows.map(row => [row.id,row.slug,row.name,row.current_version,
+    row.passcode_enabled,row.share_toolbar_enabled,row.share_ai_chat_enabled,row.watermark_enabled,row.expiry_days,row.total_views,
+    row.unread_pins,row.version_count,row.commit_title,row.changelog,row.source_channel,row.latest_version_at,row.page_count,
+    row.requirement_count,row.requirements_brief_json,row.diff_summary_json,row.updated_at,row.version_num,row.version_entry_file,row.version_panorama_json])])) return res.status(304).end();
+  const payload = {
     quota,
     projects: rows.map(r => {
-      const panorama = ensurePanorama(r.version_panorama_json ?? {}, r.version_entry_file || 'index.html');
-      const realPageCount = new Set(panorama.nodes.filter(n => n.kind !== 'ai_edge' && !n.id.startsWith('__')).map(n => n.path)).size;
+      const panorama = r.page_count == null ? ensurePanorama(unpackJson(r.version_panorama_json, {}), r.version_entry_file || 'index.html') : null;
+      const realPageCount = panorama ? new Set(panorama.nodes.filter(n => n.kind !== 'ai_edge' && !n.id.startsWith('__')).map(n => n.path)).size : Number(r.page_count);
       return {
       id: r.id,
       slug: r.slug,
@@ -940,12 +955,14 @@ apiRouter.get('/projects', requireAuth, async (req: AuthedRequest, res) => {
       unreadPins: Number(r.unread_pins) || 0,
       pageCount: realPageCount, versionCount:Number(r.version_count),latestCommitTitle:fallbackTitle(r),
       latestSourceChannel:r.source_channel || 'web',latestVersionAt:r.latest_version_at == null ? null : Number(r.latest_version_at),
-      requirementCount: panorama.requirements.length,
-      requirements: toRequirementBriefs(panorama.requirements),
+      requirementCount: panorama ? panorama.requirements.length : Number(r.requirement_count),
+      requirements: panorama ? toRequirementBriefs(panorama.requirements) : unpackJson(r.requirements_brief_json, []),
+      diffSummary: unpackJson(r.diff_summary_json,null),
       updatedAt: r.updated_at
       };
     })
-  });
+  };
+  res.type('application/json; charset=utf-8').end(JSON.stringify(payload));
 });
 
 apiRouter.get('/projects/:id/download', requireAuth, async (req: ApiRequest, res, next) => {
@@ -1034,7 +1051,7 @@ apiRouter.get('/projects/:id/versions/:versionNum/panorama', requireAuth, async 
     const owned = await ownedTimelineVersion(req,res);
     if (!owned) return;
     const {row} = owned;
-    res.json({versionNum:row.version_num,entryFile:row.entry_file,panorama:ensurePanorama(row.panorama_json,row.entry_file),domDigest:JSON.parse(row.dom_digest_json || '[]')});
+    res.json({versionNum:row.version_num,entryFile:row.entry_file,panorama:ensurePanorama(unpackJson(row.panorama_json,{}),row.entry_file),domDigest:unpackJson(row.dom_digest_json,[])});
   } catch (error) { next(error); }
 });
 apiRouter.patch('/projects/:id/versions/:versionNum', requireAuth, async (req: AuthedRequest,res,next) => {
@@ -1046,6 +1063,7 @@ apiRouter.patch('/projects/:id/versions/:versionNum', requireAuth, async (req: A
     if (!owned) return;
     const {db,row} = owned;
     await db.run('UPDATE project_versions SET commit_title=COALESCE(?,commit_title),changelog=COALESCE(?,changelog) WHERE id=? AND is_purged=FALSE',[commitTitle?.trim() ?? null,changelog?.replace(/\r\n?/g,'\n').trim() ?? null,row.id]);
+    invalidateProject(row.project_id);
     const updated = await db.get(`SELECT ${timelineColumns} FROM project_versions WHERE id=? AND is_purged=FALSE`,[row.id]);
     if (!updated) return res.status(404).json({error:'VERSION_NOT_FOUND'});
     res.json({version:versionDetails(updated)});
@@ -1076,14 +1094,15 @@ apiRouter.patch('/projects/:id/panorama-layout', requireAuth, async (req: Authed
       if (!project) return { error: 'NOT_FOUND', message: '项目不存在' };
       const verRow = await session.get(`SELECT id, version_num, entry_file, panorama_json FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE${lock}`, [project.id, requestedVersion ?? project.current_version]);
       if (!verRow) return { error: 'VERSION_NOT_FOUND', message: '版本不存在或已清理' };
-      const nextPanorama = ensurePanorama(verRow.panorama_json, verRow.entry_file || 'index.html');
+      const nextPanorama = ensurePanorama(unpackJson(verRow.panorama_json,{}), verRow.entry_file || 'index.html');
       if (rawOffsets !== undefined) nextPanorama.cardOffsets = sanitizeCardOffsets(rawOffsets, new Set(nextPanorama.nodes.map(node => node.id)), new Set(nextPanorama.requirements.map(requirement => requirement.id)));
       if (rawViewport === null) delete nextPanorama.viewport;
       else if (viewport) nextPanorama.viewport = viewport;
-      await session.run('UPDATE project_versions SET panorama_json = ? WHERE id = ?', [JSON.stringify(nextPanorama), verRow.id]);
+      await session.run('UPDATE project_versions SET panorama_json = ? WHERE id = ?', [packJson(nextPanorama), verRow.id]);
       await session.run('UPDATE projects SET updated_at = ? WHERE id = ?', [Date.now(), project.id]);
       return { ok: true, version: verRow.version_num, cardOffsets: nextPanorama.cardOffsets ?? {}, viewport: nextPanorama.viewport ?? null };
     });
+    if (!result.error) invalidateProject(req.params.id);
     return res.status(result.error ? 404 : 200).json(result);
   } catch (error) {
     return next(error);
@@ -1112,7 +1131,7 @@ apiRouter.get('/projects/:id/tree', requireAuth, async (req: AuthedRequest, res)
   if (!project) return res.status(404).json({ error: 'NOT_FOUND' });
   const version = await db.get<any>(`SELECT version_num, entry_file, panorama_json FROM project_versions WHERE project_id=? AND version_num=? AND is_purged=FALSE`, [project.id, project.current_version]);
   if (!version) return res.status(404).json({ error: 'VERSION_NOT_FOUND' });
-  const panorama = ensurePanorama(version.panorama_json, version.entry_file || 'index.html');
+  const panorama = ensurePanorama(unpackJson(version.panorama_json,{}), version.entry_file || 'index.html');
   const pins = await db.query<any>(`SELECT page_path, status FROM review_pins WHERE project_id=? AND is_hidden=FALSE AND deleted_at IS NULL`, [project.id]);
   const counts = new Map<string, { openPins: number; totalPins: number }>();
   pins.forEach(pin => { const count = counts.get(pin.page_path) || { openPins: 0, totalPins: 0 }; count.totalPins++; if (pin.status === 'open') count.openPins++; counts.set(pin.page_path, count); });
@@ -1133,7 +1152,10 @@ apiRouter.delete('/projects/:id', requireAuth, async (req: AuthedRequest, res) =
     const now=Date.now();
     await session.run("UPDATE projects SET status='deleted',deleted_at=?,updated_at=?,total_storage_bytes=0 WHERE id=?",[now,now,row.id]);
     await session.run('UPDATE project_versions SET is_purged=TRUE WHERE project_id=?',[row.id]);
+    await session.run('DELETE FROM project_wiki_pages WHERE project_id=?',[row.id]);
+    await deleteVersionFiles(session,row.id);
   });
+  invalidateProject(row.id);
   const projDir = path.join(CONFIG.STORAGE_DIR, row.id);
   fs.rmSync(projDir, { recursive: true, force: true });
   const quota = await getUserQuota(db, req.user!);
@@ -1226,6 +1248,8 @@ apiRouter.patch('/projects/:id/settings', requireAuth, async (req: AuthedRequest
     ]
   );
 
+  invalidateProject(row.id);
+  if (slug !== row.slug) { invalidateProject(row.slug); invalidateProject(slug); }
   const updated = await db.get<any>(`SELECT * FROM projects WHERE id = ?`, [row.id]);
   const payload = await buildFullProjectPayload(db, updated, req, res);
   return res.json({ project: payload });
@@ -1249,6 +1273,7 @@ apiRouter.post(keyManagementPath, requireAuth, async (req: AuthedRequest, res, n
       source_pull_key_last_used_at = NULL, source_pull_enabled = TRUE, updated_at = ?
       WHERE id = ? AND owner_id = ? AND status = 'active' AND deleted_at IS NULL RETURNING *`,[hashToken(token),prefix,now,now,row.id,req.user!.id]);
     if (!updated) return res.status(404).json({error:'NOT_FOUND'});
+    invalidateProject(row.id);
     resetShareKeyUsage(row.id);
     return res.status(201).json({token,prefix,createdAt:now,mcpUrl:`${resolveBaseUrl(req)}/mcp`,project:await buildFullProjectPayload(db,updated,req,res)});
   } catch (error) { next(error); }
@@ -1264,6 +1289,7 @@ apiRouter.delete(keyManagementPath, requireAuth, async (req: AuthedRequest, res,
       source_pull_key_last_used_at = NULL, updated_at = CASE WHEN source_pull_key_hash IS NULL THEN updated_at ELSE ? END
       WHERE id = ? AND owner_id = ? AND status = 'active' AND deleted_at IS NULL RETURNING *`,[Date.now(),row.id,req.user!.id]);
     if (!updated) return res.status(404).json({error:'NOT_FOUND'});
+    invalidateProject(row.id);
     resetShareKeyUsage(row.id);
     return res.json({ok:true,...(!row.source_pull_key_hash ? {alreadyRevoked:true} : {}),project:await buildFullProjectPayload(db,updated,req,res)});
   } catch (error) { next(error); }
@@ -1276,6 +1302,7 @@ apiRouter.post('/projects/:id/rollback', requireAuth, createRateLimiter('upload'
   try {
     const db = await getDb();
     const newVersion = await revertVersion(db,req.user!.id,req.params.id,targetVersion,req.body.commitTitle,req.body.changelog);
+    invalidateProject(req.params.id);
     const updated = (await db.get('SELECT * FROM projects WHERE id=?',[req.params.id]))!;
     await regeneratePrdPreservingManual(db,updated,newVersion);
     res.json({project:await buildFullProjectPayload(db,updated,req,res),rolledBackTo:targetVersion,newVersion});
@@ -1354,7 +1381,7 @@ function sanitizeManualPrdRules(rawRules: unknown, fallbackPage: string): PrdRul
 
 async function prdFields(db:DbAdapter,id:string,row:any) {
   const rules=await visiblePrdRules(db,id,row?.rules_json);
-  const filtered=rules.length!==JSON.parse(row?.rules_json || '[]').length;
+  const filtered=rules.length!==unpackJson(row?.rules_json,[]).length;
   return {rules,markdownZh:filtered ? rulesMarkdown(row.title,rules) : row?.markdown_zh || '',markdownEn:filtered ? rulesMarkdown(row.title,rules,'en') : row?.markdown_en || '',skillName:row?.skill_name ?? null,skillVersion:row?.skill_version ?? null,generatedBy:row?.generated_by ?? null};
 }
 
@@ -1410,8 +1437,16 @@ apiRouter.get('/projects/:id/public-manifest', async (req: AuthedRequest, res) =
   }
   const version = await db.get<any>(`SELECT version_num, entry_file, panorama_json FROM project_versions WHERE project_id=? AND version_num=? AND is_purged=FALSE`, [project.id, project.current_version]);
   if (!version) return res.status(404).json({ error: 'VERSION_NOT_FOUND' });
-  const panorama = ensurePanorama(version.panorama_json, version.entry_file || 'index.html');
-  return res.json({ version: version.version_num, entryPath: version.entry_file || 'index.html', requirements: panorama.requirements.map(requirement => ({ id: requirement.id, name: requirement.name, entryPath: requirement.entryPath, ...(requirement.folderPrefix ? { folderPrefix: requirement.folderPrefix } : {}), pageCount: requirement.pageCount, pages: requirement.pages.map(page => ({ path: page.path, title: page.title })) })) });
+  const remaining = project.expires_at == null ? Infinity : Math.floor((project.expires_at-Date.now())/1000);
+  const cacheable = req.get('Origin') !== 'null' && !project.passcode_enabled && project.share_toolbar_enabled && remaining > 5;
+  if (cacheable) {
+    const maxAge = Math.min(30,remaining);
+    res.set('Cache-Control',`public, max-age=${maxAge}, stale-while-revalidate=${Math.min(60,remaining-maxAge)}`);
+    if (matchesEtag(req,res,[project.id,project.current_version,project.updated_at])) return res.status(304).end();
+  } else if (req.get('Origin') !== 'null') res.set('Cache-Control','private, no-store');
+  const panorama = ensurePanorama(unpackJson(version.panorama_json,{}), version.entry_file || 'index.html');
+  const payload = { version: version.version_num, entryPath: version.entry_file || 'index.html', requirements: panorama.requirements.map(requirement => ({ id: requirement.id, name: requirement.name, entryPath: requirement.entryPath, ...(requirement.folderPrefix ? { folderPrefix: requirement.folderPrefix } : {}), pageCount: requirement.pageCount, pages: requirement.pages.map(page => ({ path: page.path, title: page.title })) })) };
+  return res.type('application/json; charset=utf-8').end(JSON.stringify(payload));
 });
 
 apiRouter.post('/projects/:id/pins', async (req: AuthedRequest, res) => {
@@ -1666,7 +1701,7 @@ apiRouter.patch('/projects/:id/prd', requireAuth, async (req: AuthedRequest, res
   const fallbackPage = verRow?.entry_file || 'index.html';
   const pagePaths: string[] = (() => {
     try {
-      return (JSON.parse(verRow?.dom_digest_json || '[]') as Array<{ path?: string }>).map(p => p.path || '').filter(Boolean);
+      return unpackJson<Array<{path?:string}>>(verRow?.dom_digest_json,[]).map(p => p.path || '').filter(Boolean);
     } catch {
       return [fallbackPage];
     }
@@ -1677,7 +1712,7 @@ apiRouter.patch('/projects/:id/prd', requireAuth, async (req: AuthedRequest, res
   if (('markdownZh' in body && !body.markdownZh.trim()) || ('markdownEn' in body && !body.markdownEn.trim())) {
     return res.status(400).json({ error: 'INVALID_PRD_MARKDOWN', message: 'PRD 正文不能为空 / PRD markdown cannot be empty' });
   }
-  const existingRules: PrdRule[] = JSON.parse(existing?.rules_json || '[]');
+  const existingRules = unpackJson<PrdRule[]>(existing?.rules_json,[]);
   let rules: PrdRule[] | null;
   if (body.rules !== undefined) {
     rules = sanitizeManualPrdRules(body.rules, fallbackPage);

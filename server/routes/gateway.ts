@@ -1,7 +1,10 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { promisify } from 'util';
+import { resolveProjectBySlug, resolveProjectVersion } from '../cache/projectCache';
+import { etagMatches, negotiateEncoding, prepareAsset } from '../gateway/preparedAssets';
+import { webpDerivative } from '../gateway/derivatives';
+import { unpackJson } from '../jsonColumn';
 import zlib from 'zlib';
 import express, { Request, Response } from 'express';
 import { load } from 'cheerio';
@@ -10,7 +13,7 @@ import { attachOptionalUser, AuthedRequest, httpOrigin, signVisitorCapabilityTok
 import { clearFailures, createRateLimiter, failureLockRemaining, registerFailure } from '../rateLimit';
 import { verifySafePreviewTicket } from './adminApi';
 import { getUserEffectiveQuota } from '../quotaService';
-import { getConfigValue } from '../configService';
+import { getConfigValue, getConfigSnapshot } from '../configService';
 import { CONFIG, isIsolatedPreviewOrigin, isPreviewHost, normalizeHost } from '../config';
 import { isValidPublicSandboxPolicy } from '../configRegistry';
 import { ensurePanorama } from '../requirements';
@@ -21,60 +24,6 @@ export const gatewayRouter = express.Router();
 const UNLOCK_WINDOW_MS = 10 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
 const UNLOCK_LOCK_MS = 10 * 60 * 1000;
-
-const gzipAsync = promisify(zlib.gzip);
-
-interface CachedTextAsset {
-  raw: Buffer;
-  gzip: Buffer | null;
-  etagRaw: string;
-  etagGzip: string | null;
-  bytes: number;
-}
-
-const CSS_CACHE_MAX_ENTRIES = 256;
-const CSS_CACHE_MAX_BYTES = 4 * 1024 * 1024;
-const CSS_CACHE_MAX_SINGLE_BYTES = 1024 * 1024;
-const rewrittenCssCache = new Map<string, CachedTextAsset>();
-let rewrittenCssCacheBytes = 0;
-
-function acceptsGzip(req: Request): boolean {
-  const header = String(req.headers['accept-encoding'] || '');
-  if (!header) return false;
-  let explicitGzipQ: number | null = null;
-  let wildcardQ: number | null = null;
-  for (const part of header.split(',')) {
-    const [encodingRaw, ...params] = part.trim().toLowerCase().split(';');
-    const encoding = encodingRaw.trim();
-    if (encoding !== 'gzip' && encoding !== '*') continue;
-    let q = 1;
-    for (const param of params) {
-      const [k, v] = param.trim().split('=');
-      if (k === 'q' && v !== undefined) {
-        const parsed = Number.parseFloat(v);
-        if (Number.isFinite(parsed)) q = Math.max(0, Math.min(1, parsed));
-      }
-    }
-    if (encoding === 'gzip') {
-      explicitGzipQ = explicitGzipQ === null ? q : Math.max(explicitGzipQ, q);
-    } else {
-      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
-    }
-  }
-  if (explicitGzipQ !== null) return explicitGzipQ > 0;
-  return wildcardQ !== null && wildcardQ > 0;
-}
-
-function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): boolean {
-  if (!ifNoneMatch) return false;
-  const raw = (Array.isArray(ifNoneMatch) ? ifNoneMatch.join(',') : ifNoneMatch).trim();
-  if (!raw) return false;
-  if (raw === '*') return true;
-  const target = etag.replace(/^W\//, '');
-  const tokens = raw.match(/(?:W\/)?"[^"]*"/g);
-  if (!tokens) return false;
-  return tokens.some(token => token.replace(/^W\//, '') === target);
-}
 
 function injectIntoHtmlHead(html: string, snippet: string): string {
   // Find the first real <head...> tag outside HTML comments (<!-- ... -->)
@@ -88,70 +37,31 @@ function injectIntoHtmlHead(html: string, snippet: string): string {
   return html.replace(/^(\s*(?:<!doctype[^>]*>\s*)?(?:<html\b[^>]*>\s*)?)/i, start => start + snippet);
 }
 
-function isRealPathInside(filePath: string, rootDir: string): boolean {
+async function relativeRealPath(filePath: string, rootDir: string): Promise<string | null> {
   try {
-    const realRoot = fs.realpathSync(rootDir);
-    const realTarget = fs.realpathSync(filePath);
-    return realTarget === realRoot || realTarget.startsWith(realRoot + path.sep);
+    const [root, target] = await Promise.all([fs.promises.realpath(rootDir), fs.promises.realpath(filePath)]);
+    return target.startsWith(root + path.sep) ? path.relative(root, target) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function getRewrittenCssRepresentation(
-  filePath: string,
-  relPage: string,
-  stat: fs.Stats,
-  wantGzip: boolean
-): Promise<{ body: Buffer; isGzip: boolean; etag: string }> {
-  if (stat.size <= CSS_CACHE_MAX_SINGLE_BYTES) {
-    const key = `${filePath}\0${relPage}\0${stat.mtimeMs}\0${stat.size}`;
-    let entry = rewrittenCssCache.get(key);
-    if (entry) {
-      rewrittenCssCache.delete(key);
-      rewrittenCssCache.set(key, entry);
-    } else {
-      const rawCss = fs.readFileSync(filePath, 'utf8');
-      const rewritten = rewritePrototypeCss(rawCss, relPage);
-      const raw = Buffer.from(rewritten, 'utf8');
-      const compressed = raw.length >= 1024 ? await gzipAsync(raw, { level: 6 }) : null;
-      const gzip = compressed && compressed.length < raw.length ? compressed : null;
-      const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-      const etagRaw = `"${hash}"`;
-      const etagGzip = gzip ? `"${hash}-gz"` : null;
-      const bytes = raw.length + (gzip ? gzip.length : 0);
-      entry = { raw, gzip, etagRaw, etagGzip, bytes };
-      if (bytes <= CSS_CACHE_MAX_BYTES / 2) {
-        rewrittenCssCache.set(key, entry);
-        rewrittenCssCacheBytes += bytes;
-        while (rewrittenCssCache.size > CSS_CACHE_MAX_ENTRIES || rewrittenCssCacheBytes > CSS_CACHE_MAX_BYTES) {
-          const oldestKey = rewrittenCssCache.keys().next().value;
-          if (oldestKey === undefined) break;
-          const oldest = rewrittenCssCache.get(oldestKey);
-          rewrittenCssCache.delete(oldestKey);
-          if (oldest) rewrittenCssCacheBytes -= oldest.bytes;
-        }
-      }
-    }
-    const useGzip = Boolean(wantGzip && entry.gzip && entry.etagGzip);
-    return {
-      body: useGzip ? entry.gzip! : entry.raw,
-      isGzip: useGzip,
-      etag: useGzip ? entry.etagGzip! : entry.etagRaw
-    };
+async function sendTextAsset(res: Response, key: string, read: () => Promise<Buffer>) {
+  if (res.locals.protectedAsset || res.locals.safePreview) {
+    return res.end(res.req.method === 'HEAD' ? undefined : await read());
   }
-
-  // Oversized CSS (> 1 MiB): rewrite & compress asynchronously without blocking the event loop or thrashing LRU
-  const rawCss = await fs.promises.readFile(filePath, 'utf8');
-  const raw = Buffer.from(rewritePrototypeCss(rawCss, relPage), 'utf8');
-  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
-  if (wantGzip && raw.length >= 1024) {
-    const gzip = await gzipAsync(raw, { level: 5 });
-    if (gzip.length < raw.length) {
-      return { body: gzip, isGzip: true, etag: `"${hash}-gz"` };
-    }
-  }
-  return { body: raw, isGzip: false, etag: `"${hash}"` };
+  res.vary('Accept-Encoding');
+  res.locals.skipCompression = true;
+  const encoding = negotiateEncoding(res.req.get('Accept-Encoding'));
+  if (!encoding) return res.status(406).end();
+  const asset = await prepareAsset(key, read);
+  const etag = `"${asset.hash}${encoding === 'br' ? '-br' : encoding === 'gzip' ? '-gz' : ''}"`;
+  res.set('ETag', etag);
+  if (etagMatches(res.req.get('If-None-Match'), etag)) return res.status(304).end();
+  if (encoding !== 'identity') res.set('Content-Encoding', encoding);
+  const body = asset[encoding === 'identity' ? 'raw' : encoding];
+  res.set('Content-Length', String(body.length));
+  return res.end(res.req.method === 'HEAD' ? undefined : body);
 }
 
 function escapeHtml(str: string): string {
@@ -283,7 +193,7 @@ function buildSafePreviewCsp(req: Request, projectSlug?: string, includeAncestor
   return directives.join('; ');
 }
 
-async function applySandboxHeaders(res: Response, filePath: string, projectSlug?: string) {
+function applySandboxHeaders(res: Response, filePath: string, { values }: Awaited<ReturnType<typeof getConfigSnapshot>>, projectSlug?: string) {
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   if (res.locals.safePreview) {
@@ -294,7 +204,7 @@ async function applySandboxHeaders(res: Response, filePath: string, projectSlug?
     res.set('Referrer-Policy',res.req.query.__admin_preview_ticket ? 'no-referrer' : 'same-origin');
     return;
   }
-  const policy = await getConfigValue<string>('preview.embed_param_policy');
+  const policy = String(values['preview.embed_param_policy']);
   let ancestor = "'self'";
   if (['deny','disabled'].includes(policy)) {
     ancestor = "'none'";
@@ -306,9 +216,9 @@ async function applySandboxHeaders(res: Response, filePath: string, projectSlug?
   } else res.setHeader('X-Frame-Options','SAMEORIGIN');
   let sandbox = '';
   if (CONFIG.IS_PROD) {
-    let directive = await getConfigValue<string>('preview.sandbox_policy');
+    let directive = String(values['preview.sandbox_policy']);
     if (res.locals.isIsolatedPublic && isIsolatedPreviewOrigin() && !res.locals.protectedAsset) {
-      const publicPolicy = await getConfigValue<string>('preview.public_sandbox_policy');
+      const publicPolicy = String(values['preview.public_sandbox_policy']);
       if (isValidPublicSandboxPolicy(publicPolicy)) directive = publicPolicy;
       else console.warn('[HIGH] Invalid public sandbox policy; using opaque preview sandbox');
     }
@@ -322,24 +232,24 @@ async function applySandboxHeaders(res: Response, filePath: string, projectSlug?
   if (res.locals.versionedMount && res.locals.isIsolatedPublic) {
     let cacheControl = 'public, max-age=31536000, immutable';
     if (isHtml) {
-      const ttl = Number(await getConfigValue<number>('preview.cache.versioned_html_ttl_sec')) || 0;
+      const ttl = Number(values['preview.cache.versioned_html_ttl_sec']) || 0;
       cacheControl = ttl <= 0 ? 'no-cache, max-age=0, must-revalidate' : `public, max-age=${ttl}, stale-while-revalidate=${Math.min(60, ttl * 2)}`;
     }
     res.set('Cache-Control', cacheControl);
     return;
   }
   if (isHtml) {
-    res.setHeader('Cache-Control', await getConfigValue<string>('preview.cache.html_header'));
+    res.setHeader('Cache-Control', String(values['preview.cache.html_header']));
     return;
   }
   const base = path.basename(filePath);
   const looksHashed = /[-.]((?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,32})\.(?:js|mjs|cjs|css|map|json|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|pdf)$/i.test(base);
   if (looksHashed) {
-    res.setHeader('Cache-Control', `public, max-age=${await getConfigValue('preview.cache.hashed_asset_ttl_sec')}, immutable`);
+    res.setHeader('Cache-Control', `public, max-age=${values['preview.cache.hashed_asset_ttl_sec']}, immutable`);
   } else if (/\.(js|mjs|cjs|css|map|json)$/i.test(filePath)) {
-    res.setHeader('Cache-Control', `public, max-age=${await getConfigValue('preview.cache.script_css_ttl_sec')}`);
+    res.setHeader('Cache-Control', `public, max-age=${values['preview.cache.script_css_ttl_sec']}`);
   } else {
-    res.setHeader('Cache-Control', `public, max-age=${await getConfigValue('preview.cache.media_font_ttl_sec')}`);
+    res.setHeader('Cache-Control', `public, max-age=${values['preview.cache.media_font_ttl_sec']}`);
   }
 }
 
@@ -623,7 +533,7 @@ function projectGate(req:Request,res:Response,project:any,refererAsset=false) {
   res.locals.safePreview = safe;
   res.locals.protectedAsset = project.passcode_enabled;
   res.locals.isIsolatedPublic = onPreview;
-  if (isolated && project.passcode_enabled) res.set('Cache-Control','private, no-store');
+  if (project.passcode_enabled) res.set('Cache-Control','private, no-store');
   if (isolated && !onPreview && !safe && !project.passcode_enabled && refererAsset) {
     res.set('Cache-Control','no-store').sendStatus(404);
     return false;
@@ -639,10 +549,7 @@ function projectGate(req:Request,res:Response,project:any,refererAsset=false) {
 
 gatewayRouter.get('/p/:slug', async (req, res) => {
   const db = await getDb();
-  const project = await db.get<any>(
-    `SELECT * FROM projects WHERE slug = ?`,
-    [req.params.slug]
-  );
+  const project = await resolveProjectBySlug(db, req.params.slug);
 
   if (!project) {
     const [code, html] = renderMinimalStatusPage(
@@ -669,28 +576,30 @@ gatewayRouter.get('/p/:slug', async (req, res) => {
 
   if (!res.locals.safePreview && !hasValidGateCookie(req, project)) {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    return res.status(200).send(renderPasscodeGateHtml(project));
+    return res.status(200).type('html').end(req.method === 'HEAD' ? undefined : renderPasscodeGateHtml(project));
   }
 
-  const verRow = await db.get<any>(
-    `SELECT entry_file, panorama_json FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE`,
-    [project.id, project.current_version]
-  );
+  const verRow = await resolveProjectVersion(db, project, project.current_version);
   if (!verRow) return res.status(404).send('Version assets missing');
   const defaultEntryFile = String(verRow.entry_file || 'index.html');
-  const panorama = ensurePanorama(verRow.panorama_json, defaultEntryFile);
   const requestedRequirement = typeof req.query.req === 'string' ? req.query.req : '';
-  const requestedEntry = panorama.requirements.find(item => item.id === requestedRequirement)?.entryPath;
+  let requestedEntry: string | undefined;
+  if (requestedRequirement) {
+    const row = await db.get('SELECT panorama_json FROM project_versions WHERE project_id=? AND version_num=? AND is_purged=FALSE', [project.id, project.current_version]);
+    requestedEntry = ensurePanorama(unpackJson(row?.panorama_json, {}), defaultEntryFile).requirements.find(item => item.id === requestedRequirement)?.entryPath;
+  }
   const targetEntryFile = requestedEntry && isFileSafeRelativePath(requestedEntry) ? requestedEntry : defaultEntryFile;
   const entryFile = targetEntryFile.split('/').map(encodeURIComponent).join('/');
 
   // Record visit analytics (skip internal workspace iframe embeds)
   let visitId = '';
-  const embedPolicy = await getConfigValue<string>('preview.embed_param_policy');
+  const { values } = await getConfigSnapshot();
+  const embedPolicy = String(values['preview.embed_param_policy']);
+  const ua = req.get('user-agent') || '';
+  const blocked = (values['preview.bot_ua_blocklist'] as string[]).some(token => token.trim() && ua.toLowerCase().includes(token.trim().toLowerCase()));
   if (!res.locals.safePreview && req.query.embed === '1' && ['disabled','deny'].includes(embedPolicy)) return res.status(403).send('禁止嵌入该原型');
-  if (!res.locals.safePreview && !(req.query.embed === '1' && embedPolicy === 'ignore')) {
+  if (req.method !== 'HEAD' && !blocked && !res.locals.safePreview && !(req.query.embed === '1' && embedPolicy === 'ignore')) {
     visitId = crypto.randomUUID();
-    const ua = String(req.headers['user-agent'] || '');
     const deviceType = /Mobile|Android|iPhone|iPad/i.test(ua) ? 'mobile' : 'desktop';
     await db.run(
       `INSERT INTO visit_logs (id, project_id, version_num, device_type, duration_sec, ip_masked, visited_at)
@@ -708,6 +617,7 @@ gatewayRouter.get('/p/:slug', async (req, res) => {
   const mount = isIsolatedPreviewOrigin() && !project.passcode_enabled && !res.locals.safePreview
     ? `${httpOrigin(CONFIG.PREVIEW_ORIGIN)}/s/${encodeURIComponent(project.slug)}/__v${project.current_version}` : `/s/${encodeURIComponent(project.slug)}`;
   res.set('Cache-Control', (res.locals.safePreview || project.passcode_enabled) ? 'private, no-store' : 'no-store');
+  if (mount.startsWith('http') && !res.locals.isIsolatedPublic) res.set('Link', `<${httpOrigin(CONFIG.PREVIEW_ORIGIN)}>; rel=preconnect`);
   return res.redirect(302, `${mount}/${entryFile}${querySuffix}`);
 });
 
@@ -821,6 +731,7 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
   var projectId = (boot && boot.projectId) || (scriptEl && scriptEl.getAttribute('data-project-id')) || '';
   var slug = (boot && boot.slug) || (scriptEl && scriptEl.getAttribute('data-lingo-slug')) || '';
   var version = String((boot && boot.version) || (scriptEl && scriptEl.getAttribute('data-version')) || '1');
+  var isHistorical = boot ? Boolean(boot.historical) : scriptEl && scriptEl.getAttribute('data-historical') === '1';
   var pagePath = (boot && boot.pagePath) || (scriptEl && scriptEl.getAttribute('data-page')) || 'index.html';
   var visitorToken = (scriptEl && scriptEl.getAttribute('data-visitor-token')) || '';
   if (visitorToken && scriptEl && typeof scriptEl.removeAttribute === 'function') {
@@ -1371,17 +1282,33 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
 
   // Heartbeat duration reporter for real external visits
   var heartbeatTimer = null;
-  if (visitId) {
-    var startTs = Date.now();
-    heartbeatTimer = setInterval(function() {
-      if (!isProtoRoot) return;
-      var sec = Math.round((Date.now() - startTs) / 1000);
-      visitorFetch('/p/' + slug + '/heartbeat', {
+  if (visitId && !isEmbed && isProtoRoot) {
+    var activeSince = 0, visibleMillis = 0;
+    var heartbeatUrl = '/p/' + encodeURIComponent(slug) + '/heartbeat';
+    function report(final) {
+      if (!isProtoRoot || isEmbed) return;
+      var body = JSON.stringify({visitId: visitId, durationSec: Math.round((visibleMillis + (activeSince ? Date.now() - activeSince : 0)) / 1000)});
+      if (final && !visitorToken && !opaqueOrigin && window.navigator && window.navigator.sendBeacon) {
+        try { if (window.navigator.sendBeacon(heartbeatUrl, new Blob([body], {type:'application/json'}))) return; } catch (error) {}
+      }
+      visitorFetch(heartbeatUrl, {
         method: 'POST',
+        keepalive: Boolean(final),
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ visitId: visitId, durationSec: sec })
+        body: body
       }).catch(function(){});
-    }, 15000);
+    }
+    function syncHeartbeat() {
+      if (document.visibilityState === 'visible' && !heartbeatTimer) {
+        activeSince = Date.now(); heartbeatTimer = setInterval(function(){ report(false); }, 30000);
+      } else if (document.visibilityState !== 'visible' && heartbeatTimer) {
+        visibleMillis += Date.now() - activeSince; activeSince = 0;
+        clearInterval(heartbeatTimer); heartbeatTimer = null;
+      }
+    }
+    addRootListener(document, 'visibilitychange', syncHeartbeat);
+    addRootListener(window, 'pagehide', function(){ report(true); });
+    syncHeartbeat();
   }
 
   // Notify parent workspace once route helpers initialize (see notifyParentRoute below)
@@ -2345,6 +2272,7 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
         reopenedEntry = entry;
       }
     });
+    observeBody();
     if (reopenedEntry) {
       openPinTip(reopenedEntry);
     } else if (prevActivePinId && !focusedPinSheetActive) {
@@ -2354,7 +2282,7 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
   }
 
   function loadPins() {
-    if (!projectId || !showPins) return;
+    if (!projectId || !showPins || isHistorical) return;
     visitorFetch('/api/projects/' + projectId + '/public-pins')
       .then(function(r) { return r.ok ? r.json() : { pins: [] }; })
       .then(function(d) { pins = d.pins || []; renderPins(); })
@@ -2550,11 +2478,17 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
   var domObs = null;
   function observeBody() {
     if (!isProtoRoot) return;
-    if (typeof ResizeObserver === 'function' && document.body) {
+    if (!pinEntries.length) {
+      if (domObs) { domObs.disconnect(); domObs = null; }
+      if (anchorResizeObs) { anchorResizeObs.disconnect(); anchorResizeObs = null; }
+      if (observedAnchors) observedAnchors.clear();
+      return;
+    }
+    if (!anchorResizeObs && typeof ResizeObserver === 'function' && document.body) {
       anchorResizeObs = new ResizeObserver(scheduleReposition);
       anchorResizeObs.observe(document.body);
     }
-    if (typeof MutationObserver === 'function' && document.body) {
+    if (!domObs && typeof MutationObserver === 'function' && document.body) {
       domObs = new MutationObserver(function() {
         domVersion++;
         scheduleReposition();
@@ -3497,13 +3431,13 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
     guardObserver.observe(document.documentElement, { childList: true });
     guardObserver.observe(host, { attributes: true, attributeFilter: ['style','class','hidden'] });
     repairTimer = setInterval(function() {
-      if (!isProtoRoot) return;
+      if (!isProtoRoot || document.hidden) return;
       repairHost();
       var css = window.getComputedStyle(host);
       if (css.display !== 'block' || css.visibility !== 'visible' || css.opacity !== '1' || css.position !== 'fixed' ||
           css.transform !== 'none' || css.clipPath !== 'none' || css.filter !== 'none' || css.zIndex !== '2147483646' ||
           [css.top,css.right,css.bottom,css.left].some(function(edge) { return edge !== '0px'; })) host.style.cssText = guardedStyle;
-    }, guardIntervalMs);
+    }, Math.min(60000, Math.max(200, guardIntervalMs)));
   }
 
   rootUiCleanup = function() {
@@ -3511,6 +3445,7 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
     if (guardObserver && typeof guardObserver.disconnect === 'function') { guardObserver.disconnect(); guardObserver = null; }
     if (domObs && typeof domObs.disconnect === 'function') { domObs.disconnect(); domObs = null; }
     if (anchorResizeObs && typeof anchorResizeObs.disconnect === 'function') { anchorResizeObs.disconnect(); anchorResizeObs = null; }
+    if (observedAnchors) observedAnchors.clear();
     if (heartbeatTimer && typeof clearInterval === 'function') { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (ovToastTimer) { clearTimeout(ovToastTimer); ovToastTimer = null; }
     if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
@@ -3529,35 +3464,47 @@ export const OVERLAY_SCRIPT_SOURCE = `(function() {
   if (!isProtoRoot) teardownRootUi();
 })();`;
 
-const OVERLAY_SCRIPT_BUFFER = Buffer.from(OVERLAY_SCRIPT_SOURCE, 'utf8');
+function overlayBuffer(): Buffer {
+  if (__dirname.includes(`${path.sep}dist${path.sep}`)) {
+    try { return fs.readFileSync(path.resolve(__dirname, '../gateway/overlay.min.js')); } catch {}
+  }
+  try {
+    const code = require('esbuild').transformSync(OVERLAY_SCRIPT_SOURCE, { charset: 'utf8', supported: { 'template-literal': false }, legalComments: 'none' }).code;
+    return Buffer.from(code.replace(/^ +/gm, ''));
+  } catch { return Buffer.from(OVERLAY_SCRIPT_SOURCE); }
+}
+const OVERLAY_SCRIPT_BUFFER = overlayBuffer();
 const OVERLAY_SCRIPT_GZIP = zlib.gzipSync(OVERLAY_SCRIPT_BUFFER, { level: 9 });
+const OVERLAY_SCRIPT_BR = zlib.brotliCompressSync(OVERLAY_SCRIPT_BUFFER, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 8 } });
 export const OVERLAY_SCRIPT_HASH = crypto.createHash('sha256').update(OVERLAY_SCRIPT_BUFFER).digest('hex').slice(0, 12);
-const OVERLAY_SCRIPT_ETAG_RAW = `"${OVERLAY_SCRIPT_HASH}"`;
-const OVERLAY_SCRIPT_ETAG_GZIP = `"${OVERLAY_SCRIPT_HASH}-gz"`;
+const OVERLAY_ETAG_RAW = `"${OVERLAY_SCRIPT_HASH}"`;
+const OVERLAY_ETAG_GZIP = `"${OVERLAY_SCRIPT_HASH}-gz"`;
+const OVERLAY_ETAG_BR = `"${OVERLAY_SCRIPT_HASH}-br"`;
 
 gatewayRouter.get('/__lingo_overlay.js', (req, res) => {
   res.locals.skipCompression = true;
   const versioned = typeof req.query.v === 'string' && req.query.v === OVERLAY_SCRIPT_HASH;
-  const useGzip = acceptsGzip(req);
-  const etag = useGzip ? OVERLAY_SCRIPT_ETAG_GZIP : OVERLAY_SCRIPT_ETAG_RAW;
-  const body = useGzip ? OVERLAY_SCRIPT_GZIP : OVERLAY_SCRIPT_BUFFER;
+  const encoding = negotiateEncoding(req.get('Accept-Encoding'));
+  res.vary('Accept-Encoding');
+  if (!encoding) return res.status(406).end();
+  const etag = encoding === 'br' ? OVERLAY_ETAG_BR : encoding === 'gzip' ? OVERLAY_ETAG_GZIP : OVERLAY_ETAG_RAW;
+  const body = encoding === 'br' ? OVERLAY_SCRIPT_BR : encoding === 'gzip' ? OVERLAY_SCRIPT_GZIP : OVERLAY_SCRIPT_BUFFER;
   res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Vary', 'Accept-Encoding');
   res.setHeader('ETag', etag);
   res.setHeader('Cache-Control', versioned ? 'public, max-age=31536000, immutable' : 'no-cache');
   if (etagMatches(req.headers['if-none-match'], etag)) {
     return res.status(304).end();
   }
-  if (useGzip) {
-    res.setHeader('Content-Encoding', 'gzip');
+  if (encoding !== 'identity') {
+    res.setHeader('Content-Encoding', encoding);
   }
   res.setHeader('Content-Length', String(body.length));
   return res.end(req.method === 'HEAD' ? undefined : body);
 });
 
 // 5. Safe Static Prototype Asset Streaming + HTML Overlay Injection: GET /s/:slug/*
-gatewayRouter.get('/s/:slug/*', attachOptionalUser, async (req, res) => {
+gatewayRouter.get('/s/:slug/*', async (req, res) => {
   const project = await findActiveProject(req.params.slug);
   if (!project) {
     return res.status(404).send('Prototype not found');
@@ -3597,13 +3544,14 @@ gatewayRouter.get('/s/:slug/*', attachOptionalUser, async (req, res) => {
     return res.set('Cache-Control','no-store').redirect(302,mountPrefix + wildcardPath.split('/').map(encodeURIComponent).join('/') + querySuffix);
   }
 
-  if (fs.existsSync(targetFile) && !fs.statSync(targetFile).isDirectory()) {
-    return servePrototypeFile(res, targetFile, resolvedRoot, project);
+  const stat = await fs.promises.stat(targetFile).catch(() => null);
+  if (stat?.isFile()) {
+    return servePrototypeFile(res, targetFile, resolvedRoot, project, { stat });
   }
 
-  if (fs.existsSync(targetFile) && fs.statSync(targetFile).isDirectory()) {
+  if (stat?.isDirectory()) {
     const indexCandidate = path.join(targetFile, 'index.html');
-    if (fs.existsSync(indexCandidate)) {
+    if ((await fs.promises.stat(indexCandidate).catch(() => null))?.isFile()) {
       if (!req.path.endsWith('/')) {
         return res.set('Cache-Control','no-store').redirect(302, `${req.path}/${querySuffix}`);
       }
@@ -3616,7 +3564,7 @@ gatewayRouter.get('/s/:slug/*', attachOptionalUser, async (req, res) => {
   // file) with a <base> tag so relative `/assets` chunks still resolve after
   // a hard refresh. Asset-like requests (with an extension) keep their 404.
   if (!path.extname(wildcardPath)) {
-    const fallback = findSpaIndexFallback(resolvedRoot, wildcardPath, verRow.entry_file || 'index.html');
+    const fallback = await findSpaIndexFallback(resolvedRoot, wildcardPath, verRow.entry_file || 'index.html');
     if (fallback) {
       return servePrototypeFile(res, fallback.filePath, resolvedRoot, project, {
         baseHref: (mount ? mountPrefix : `/s/${encodeURIComponent(project.slug)}/`) + (fallback.baseRelDir ? fallback.baseRelDir.split('/').map(encodeURIComponent).join('/') + '/' : '')
@@ -3673,45 +3621,43 @@ gatewayRouter.get(
     const resolvedRoot = path.resolve(verRow.storage_dir);
     const targetFile = path.resolve(resolvedRoot, relPath);
     if (!targetFile.startsWith(resolvedRoot + path.sep)) return next();
-    if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) return next();
+    const stat = await fs.promises.stat(targetFile).catch(() => null);
+    if (!stat?.isFile()) return next();
 
-    return servePrototypeFile(res, targetFile, resolvedRoot, project);
+    return servePrototypeFile(res, targetFile, resolvedRoot, project, { stat });
   }
 );
 
 async function findActiveProject(slug: string): Promise<any | null> {
   const db = await getDb();
-  return db.get<any>(`SELECT * FROM projects WHERE slug = ?`, [slug]);
+  return resolveProjectBySlug(db, slug);
 }
 
 async function dbVersionRow(project: any, version = project.current_version): Promise<any | null> {
   if (!Number.isSafeInteger(version)) return null;
   const db = await getDb();
-  return db.get<any>(
-    `SELECT storage_dir, entry_file FROM project_versions WHERE project_id = ? AND version_num = ? AND is_purged = FALSE`,
-    [project.id, version]
-  );
+  return resolveProjectVersion(db, project, version);
 }
 
-function findSpaIndexFallback(
+async function findSpaIndexFallback(
   rootDir: string,
   requestPath: string,
   entryFile: string
-): { filePath: string; baseRelDir: string } | null {
+): Promise<{ filePath: string; baseRelDir: string } | null> {
   const segments = requestPath.split('/').filter(Boolean);
   // Strip the trailing "route file" segment, then walk up toward the root.
   if (segments.length > 0) segments.pop();
   while (segments.length >= 0) {
     const dirRel = segments.join('/');
     const candidate = path.resolve(rootDir, dirRel, 'index.html');
-    if (candidate.startsWith(rootDir + path.sep) && fs.existsSync(candidate)) {
+    if (candidate.startsWith(rootDir + path.sep) && (await fs.promises.stat(candidate).catch(() => null))?.isFile()) {
       return { filePath: candidate, baseRelDir: dirRel };
     }
     if (segments.length === 0) break;
     segments.pop();
   }
   const entryPath = path.resolve(rootDir, entryFile);
-  if (entryPath.startsWith(rootDir + path.sep) && fs.existsSync(entryPath)) {
+  if (entryPath.startsWith(rootDir + path.sep) && (await fs.promises.stat(entryPath).catch(() => null))?.isFile()) {
     return { filePath: entryPath, baseRelDir: path.posix.dirname(entryFile) === '.' ? '' : path.posix.dirname(entryFile) };
   }
   return null;
@@ -3722,16 +3668,21 @@ async function servePrototypeFile(
   filePath: string,
   rootDir: string,
   project: any,
-  options: { baseHref?: string } = {}
+  options: { baseHref?: string; stat?: fs.Stats } = {}
 ) {
-  await applySandboxHeaders(res, filePath, project?.slug);
+  const [contained, snapshot, stat] = await Promise.all([relativeRealPath(filePath, rootDir), getConfigSnapshot(), options.stat ?? fs.promises.stat(filePath).catch(() => null)]);
+  if (!stat?.isFile()) return res.status(404).end();
+  if (!contained) return res.status(403).end();
+  applySandboxHeaders(res, filePath, snapshot, project?.slug);
 
   const relPage = path.relative(rootDir, filePath).replace(/\\/g, '/');
+  const key = `${filePath}\0${stat.mtimeMs}\0${stat.size}\0${relPage}`;
 
   if (/\.(html|htm)$/i.test(filePath)) {
-    const rawHtml = fs.readFileSync(filePath, 'utf8');
-    let rewritten = rewritePrototypeHtml(rawHtml, relPage);
-    if (res.locals.safePreview) {
+    if (res.req.query.clean === '1' && !res.locals.safePreview) await attachOptionalUser(res.req as AuthedRequest, res, () => {});
+    const rewrite = async () => {
+      const rewritten = rewritePrototypeHtml(await fs.promises.readFile(filePath, 'utf8'), relPage);
+      if (!res.locals.safePreview) return rewritten;
       const document = load(rewritten);
       document('meta[http-equiv]').filter((_,meta) => document(meta).attr('http-equiv')?.trim().toLowerCase()==='refresh').remove();
       document('style').each((_, el) => {
@@ -3748,14 +3699,12 @@ async function servePrototypeFile(
           document(el).removeAttr('href');
         }
       });
-      rewritten = document.html();
-    }
+      return document.html();
+    };
 
-    const [quota, cleanPolicy, guardInterval] = await Promise.all([
-      getUserEffectiveQuota(project.owner_id),
-      getConfigValue<string>('preview.clean_param_policy'),
-      getConfigValue<number>('preview.watermark_guard_interval_ms')
-    ]);
+    const quota = await getUserEffectiveQuota(project.owner_id);
+    const cleanPolicy = String(snapshot.values['preview.clean_param_policy']);
+    const guardInterval = Math.min(60000, Math.max(200, Number(snapshot.values['preview.watermark_guard_interval_ms']) || 1000));
     const owner = (res.req as AuthedRequest).user?.id === project.owner_id || res.req.cookies?.[`lingo_owner_${project.id}`] === signVisitorPasscodeCookie(project.id,`owner:${project.passcode}`);
     const canHide = !quota.brandBadgeForced && quota.hideBadgeAllowed && (project.hide_brand_badge || res.req.query.clean === '1' && (['any','always'].includes(cleanPolicy) || ['authors_only','owner_only'].includes(cleanPolicy) && owner || cleanPolicy === 'pro_only' && quota.planCode !== 'free'));
     const requestHost = res.req.get('host');
@@ -3769,13 +3718,14 @@ async function servePrototypeFile(
       projectId: String(project.id),
       slug: String(project.slug),
       version: String(res.locals.servedVersion),
+      historical: res.locals.servedVersion !== project.current_version,
       pagePath: relPage,
       parentOrigin,
       clean: Boolean(canHide),
       forcedBrand: Boolean(quota.brandBadgeForced),
       watermark: Boolean(project.watermark_enabled),
       watermarkText: String(project.watermark_text || 'Lingo AI'),
-      guardInterval: Number(guardInterval) || 1000
+      guardInterval
     };
     const inlineBootScript = visitorCapToken
       ? ''
@@ -3787,58 +3737,47 @@ async function servePrototypeFile(
       project.id
     )}" data-lingo-slug="${escapeHtml(project.slug)}" data-version="${
       res.locals.servedVersion
-    }" data-page="${escapeHtml(relPage)}" data-share-toolbar="${shareToolbar ? '1' : '0'}" data-share-ai-chat="${shareAiChat ? '1' : '0'}" data-watermark="${
+    }" data-historical="${bootPayload.historical ? 1 : 0}" data-page="${escapeHtml(relPage)}" data-share-toolbar="${shareToolbar ? '1' : '0'}" data-share-ai-chat="${shareAiChat ? '1' : '0'}" data-watermark="${
       project.watermark_enabled ? '1' : '0'
-    }" data-watermark-text="${escapeHtml(project.watermark_text)}" data-guard-interval="${guardInterval}"></script>`;
-
-    let withBase = rewritten;
-    if (!/<meta[^>]+name\s*=\s*["']viewport["']/i.test(withBase)) {
-      const vpMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">';
-      withBase = injectIntoHtmlHead(withBase, vpMeta);
-    }
-    if (options.baseHref) {
-      const baseTag = `<base href="${escapeHtml(options.baseHref)}">`;
-      withBase = injectIntoHtmlHead(withBase, baseTag);
-    }
-
-    const finalHtml = injectIntoHtmlHead(withBase, injectedTag);
+    }" data-watermark-text="${escapeHtml(bootPayload.watermarkText)}" data-guard-interval="${guardInterval}"></script>`;
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    if (res.locals.protectedAsset || res.locals.safePreview) {
-      res.removeHeader('ETag');
-      return res.end(res.req.method === 'HEAD' ? undefined : finalHtml);
-    }
-    return res.send(finalHtml);
+    const fingerprint = crypto.createHash('sha256').update(injectedTag).update('\0').update(options.baseHref || '').digest('hex');
+    return sendTextAsset(res, `${key}\0${fingerprint}\0${res.locals.safePreview ? 1 : 0}`, async () => {
+      let html = await rewrite();
+      if (!/<meta[^>]+name\s*=\s*["']viewport["']/i.test(html)) html = injectIntoHtmlHead(html, '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">');
+      if (options.baseHref) html = injectIntoHtmlHead(html, `<base href="${escapeHtml(options.baseHref)}">`);
+      return Buffer.from(injectIntoHtmlHead(html, injectedTag));
+    });
   }
 
   if (/\.css$/i.test(filePath)) {
-    if (!isRealPathInside(filePath, rootDir)) {
-      return res.status(403).send('Forbidden path');
-    }
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(filePath);
-      if (!stat.isFile()) return res.status(404).send('Asset not found');
-    } catch {
-      return res.status(404).send('Asset not found');
-    }
-    res.locals.skipCompression = true;
-    const cacheable = !res.locals.protectedAsset && !res.locals.safePreview;
-    const rep = await getRewrittenCssRepresentation(filePath, relPage, stat, acceptsGzip(res.req));
     res.setHeader('Content-Type', 'text/css; charset=utf-8');
-    res.setHeader('Vary', 'Accept-Encoding');
-    if (cacheable) {
-      res.setHeader('ETag', rep.etag);
-      if (etagMatches(res.req.headers['if-none-match'], rep.etag)) {
-        return res.status(304).end();
-      }
-    }
-    if (rep.isGzip) {
-      res.setHeader('Content-Encoding', 'gzip');
-    }
-    res.setHeader('Content-Length', String(rep.body.length));
-    return res.end(res.req.method === 'HEAD' ? undefined : rep.body);
+    return sendTextAsset(res, key, async () => Buffer.from(rewritePrototypeCss(await fs.promises.readFile(filePath, 'utf8'), relPage)));
   }
 
-  return res.sendFile(filePath, res.locals.protectedAsset || res.locals.safePreview ? {etag:false,lastModified:false} : {});
+  if (res.locals.protectedAsset || res.locals.safePreview) return res.sendFile(filePath, { etag: false, lastModified: false });
+  let derivative = null;
+  if (CONFIG.DERIVATIVES_ENABLED && /\.(?:png|jpe?g)$/i.test(filePath) && stat.size > 65536) {
+    res.vary('Accept');
+    if (res.req.get('Accept')?.toLowerCase().split(',').some(media => media.split(';')[0].trim() === 'image/webp') && res.req.accepts('image/webp')) {
+      derivative = await webpDerivative(filePath, stat);
+    }
+  }
+  const delivered = derivative?.file ?? filePath;
+  if (derivative) res.type('image/webp').set('ETag', derivative.etag);
+  if (CONFIG.NGINX_ACCEL_PREFIX.startsWith('/') && /^public\b/i.test(String(res.getHeader('Cache-Control'))) && !/no-store/i.test(String(res.getHeader('Cache-Control'))) && !/\.xhtml$/i.test(filePath)) {
+    const root = derivative ? path.join(CONFIG.DATA_DIR, 'derivatives') : CONFIG.STORAGE_DIR;
+    const relative = await relativeRealPath(delivered, root);
+    if (relative && !relative.split(path.sep).some(part => part.startsWith('.'))) {
+      const prefix = derivative ? '/__accel_derived' : CONFIG.NGINX_ACCEL_PREFIX;
+      const etag = derivative?.etag ?? `W/"${stat.size.toString(16)}-${stat.mtime.getTime().toString(16)}"`;
+      res.type(path.extname(delivered)).set('ETag', etag);
+      if (/\.(?:html?|css|m?js|json|svg|xml|txt|wasm|csv|map)$/i.test(delivered)) res.vary('Accept-Encoding');
+      res.locals.skipCompression = true;
+      if (etagMatches(res.req.get('If-None-Match'), etag)) return res.status(304).end();
+      return res.set('X-Accel-Redirect', `${prefix}/${relative.split(path.sep).map(encodeURIComponent).join('/')}`).end();
+    }
+  }
+  return res.sendFile(delivered);
 }

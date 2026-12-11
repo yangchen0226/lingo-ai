@@ -6,10 +6,13 @@ import { CONFIG } from './config';
 import { getConfigValue } from './configService';
 import { DbAdapter, DbSession, getDb } from './db';
 import { checkDiskFreeze, getUserEffectiveQuota, EffectiveQuota } from './quotaService';
-import { ensurePanorama, sanitizeCardOffsets } from './requirements';
+import { ensurePanorama, sanitizeCardOffsets, toRequirementBriefs } from './requirements';
+import { packJson, unpackJson } from './jsonColumn';
+import { computeOwnerPhysicalBytes, computeProjectPhysicalBytes, deduplicateDirectory, materializeFromObject, recordVersionFiles } from './storage/cas';
+import { invalidateProject } from './cache/projectCache';
 import { regeneratePrdPreservingManual,savePrd } from './prdStore';
 import { extractAndAnalyzeFile, extractAndAnalyzeUpload, skipReport, SkipReport } from './zipEngine';
-import { buildFileManifest, checkedStorageDir, completeEntries, computeVersionDiff, FileManifestEntry, serializeManifest, snapshot, SourceChannel, walkVersionFiles } from './versionDiff';
+import { buildFileManifest, checkedStorageDir, completeEntries, computeVersionDiff, FileManifestEntry, indexedVersionFiles, serializeManifest, snapshot, SourceChannel, walkVersionFiles } from './versionDiff';
 
 export interface PublishInput {
   user?: AuthUser | null;
@@ -34,6 +37,10 @@ type CommitManifest = {allEntries:FileManifestEntry[]; manifestSha256:string};
 async function recordCommit(session: DbSession, projectId: string, versionNum: number, parent: number | null, manifest:CommitManifest, input: Pick<PublishInput,'sourceChannel'|'changelog'|'commitTitle'>) {
   const row = (await session.get('SELECT * FROM project_versions WHERE project_id=? AND version_num=?',[projectId,versionNum]))!;
   const baseline = parent === null ? null : await session.get('SELECT version_num,entry_file,panorama_json,dom_digest_json,file_manifest_json FROM project_versions WHERE project_id=? AND version_num=?',[projectId,parent]);
+  if (parent !== null && baseline && !completeEntries(baseline.file_manifest_json)) {
+    const files = await indexedVersionFiles(session,projectId,parent);
+    if (files.length) baseline.file_manifest_json = files;
+  }
   const diff = computeVersionDiff({...snapshot(row),parentVersionNum:parent,fileManifestJson:manifest.allEntries,manifestSha256:manifest.manifestSha256},baseline ? snapshot(baseline) : undefined);
   const body = input.changelog?.replace(/\r\n?/g,'\n').trim().slice(0,500);
   const {pagesAdded,pagesModified,pagesRemoved,filesAdded,filesModified,filesRemoved} = diff.summary;
@@ -43,7 +50,17 @@ async function recordCommit(session: DbSession, projectId: string, versionNum: n
   const changelog = body || (versionNum === 1 ? 'Initial prototype release (v1)' : `Hot update v${versionNum} (${row.original_filename})`);
   const sourceChannel = input.sourceChannel ?? 'web';
   const skipPersistDiff = Boolean(diff.purged || diff.baselineUnavailable);
-  await session.run('UPDATE project_versions SET commit_title=?,changelog=?,source_channel=?,parent_version_num=?,file_manifest_json=?,manifest_sha256=?,diff_json=? WHERE id=?',[commitTitle,changelog,sourceChannel,parent,serializeManifest(manifest.allEntries),manifest.manifestSha256,skipPersistDiff ? null : JSON.stringify(diff),row.id]);
+  await recordVersionFiles(session,projectId,versionNum,manifest.allEntries);
+  const panorama = ensurePanorama(row.panorama_json,row.entry_file);
+  const summaries: Record<string,string|number|null> = {
+    page_count:unpackJson<unknown[]>(row.dom_digest_json,[]).length,
+    requirement_count:panorama.requirements.length,
+    requirements_brief_json:JSON.stringify(toRequirementBriefs(panorama.requirements)),
+    diff_summary_json:skipPersistDiff ? null : JSON.stringify(diff.summary)
+  };
+  const columns = Object.keys(summaries).filter(column => Object.hasOwn(row,column));
+  await session.run(`UPDATE project_versions SET commit_title=?,changelog=?,source_channel=?,parent_version_num=?,file_manifest_json=?,manifest_sha256=?,diff_json=?,panorama_json=?${columns.map(column => `,${column}=?`).join('')} WHERE id=?`,[commitTitle,changelog,sourceChannel,parent,packJson(serializeManifest(manifest.allEntries)),manifest.manifestSha256,parent === null || skipPersistDiff ? null : packJson(diff),packJson(row.panorama_json),...columns.map(column => summaries[column]),row.id]);
+  await session.run('DELETE FROM project_wiki_pages WHERE project_id=? AND version_num<>?',[projectId,versionNum]);
   return {versionNum,parentVersionNum:parent,shortSha:diff.shortSha,commitTitle,changelog,sourceChannel,diffSummary:skipPersistDiff ? null : diff.summary};
 }
 
@@ -72,19 +89,14 @@ async function generateUniqueSlug(db: DbSession, hintName: string): Promise<stri
   return `lg-${Date.now().toString(36)}`;
 }
 
-function parseStoredJson(raw: unknown): any {
-  if (typeof raw !== 'string') return raw;
-  try { return JSON.parse(raw); } catch { return {}; }
-}
-
-async function checkStorage(session:DbSession, userId:string, quota:EffectiveQuota, added:number) {
-  const row = await session.get(`SELECT SUM(v.size_bytes) AS quota_used FROM project_versions v JOIN projects p ON p.id=v.project_id WHERE p.owner_id=? AND p.status<>'deleted' AND v.is_purged=FALSE`,[userId]);
-  if (Number(row?.quota_used || 0) + added > quota.maxStorageBytes) throw new Error('STORAGE_QUOTA_EXCEEDED');
+async function checkStorage(session:DbSession, userId:string, quota:EffectiveQuota, entries:FileManifestEntry[], allowNoGrowth = false) {
+  const projected = await computeOwnerPhysicalBytes(session,userId,entries);
+  if (projected > quota.maxStorageBytes && (!allowNoGrowth || projected > await computeOwnerPhysicalBytes(session,userId))) throw new Error('STORAGE_QUOTA_EXCEEDED');
 }
 
 async function saveScan(session:DbSession, projectId:string, version:number, hash:string|null, status:string, detail:string[], score:number) {
   await session.run('UPDATE project_versions SET archive_sha256=?,scan_status=?,scan_detail=? WHERE project_id=? AND version_num=?',[hash,status,JSON.stringify(detail),projectId,version]);
-  await session.run('UPDATE projects SET total_storage_bytes=(SELECT SUM(size_bytes) FROM project_versions WHERE project_id=? AND is_purged=FALSE) WHERE id=?',[projectId,projectId]);
+  await session.run('UPDATE projects SET total_storage_bytes=? WHERE id=?',[await computeProjectPhysicalBytes(session,projectId),projectId]);
   if (status !== 'flagged') return;
   await session.run('UPDATE projects SET risk_level=CASE WHEN risk_level>? THEN risk_level ELSE ? END WHERE id=?',[score,score,projectId]);
   await session.run(`INSERT INTO content_reports(id,target_type,target_id,project_id,reason_code,detail,risk_score,created_at) SELECT ?, 'version', id, project_id, 'upload_scan', ?, ?, ? FROM project_versions WHERE project_id=? AND version_num=?`,[crypto.randomUUID(),JSON.stringify(detail),score,Date.now(),projectId,version]);
@@ -120,7 +132,10 @@ async function prepareStagingClaim(
   const candidate = await db.get('SELECT storage_dir,expires_at FROM upload_stagings WHERE id=? AND claimed_by IS NULL',[stagingToken]);
   if (!candidate || candidate.expires_at < Date.now()) return null;
   let manifest: CommitManifest;
-  try { manifest = await buildFileManifest(candidate.storage_dir); }
+  try {
+    manifest = await buildFileManifest(candidate.storage_dir);
+    await deduplicateDirectory(candidate.storage_dir,manifest.allEntries);
+  }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   try {
   await db.transaction(async session => {
@@ -141,9 +156,9 @@ async function prepareStagingClaim(
 
   const now = Date.now();
   if (Number(staging.bytes_received ?? staging.size_bytes) > quota.maxUploadBytes) throw new Error('PACKAGE_TOO_LARGE');
-  await checkStorage(session,user.id,quota,Number(staging.size_bytes));
-  const domDigest = JSON.parse(staging.dom_digest_json);
-  const metadataSource = parseStoredJson(staging.panorama_json);
+  await checkStorage(session,user.id,quota,manifest.allEntries);
+  const domDigest = unpackJson<Array<{title:string}>>(staging.dom_digest_json,[]);
+  const metadataSource = unpackJson<any>(staging.panorama_json,{});
   const metadata = ensurePanorama(metadataSource?.panorama ?? metadataSource, staging.entry_file || 'index.html');
   const storedPreferredName = typeof metadataSource?.preferredName === 'string' ? metadataSource.preferredName.trim().slice(0,60) : '';
   const projectName = preferredName?.trim().slice(0,60) || storedPreferredName || deriveProjectName(staging.original_filename, domDigest[0]?.title);
@@ -217,6 +232,7 @@ async function prepareStagingClaim(
     throw error;
   }
   if (!movedFrom) return null;
+  invalidateProject(projectId);
   const project = await db.get('SELECT * FROM projects WHERE id=?',[projectId]);
   const finalizePrd = () => regeneratePrdPreservingManual(db,project!,1);
   return {project:project!,finalizePrd,versionMeta};
@@ -309,11 +325,12 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
     const info = await extract(verDir);
     try {
     const manifest = await buildFileManifest(verDir);
+    await deduplicateDirectory(verDir,manifest.allEntries);
     await db.transaction(async session => {
     if (db.engine === 'postgres') await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[user!.id]);
     const active = await session.get(`SELECT id,current_version FROM projects WHERE id=? AND status='active' AND deleted_at IS NULL${db.engine === 'postgres' ? ' FOR UPDATE' : ''}`,[existing.id]);
     if (!active) throw new Error('PROJECT_NOT_FOUND');
-    await checkStorage(session,user!.id,quota!,info.totalBytes);
+    await checkStorage(session,user!.id,quota!,manifest.allEntries);
     const count = await session.get('SELECT COUNT(CASE WHEN is_purged=FALSE THEN 1 END) AS quota_used, MAX(version_num) AS latest FROM project_versions WHERE project_id=?',[existing.id]);
     nextVer = Number(count?.latest ?? 0) + 1;
     if (Number(count?.quota_used) >= quota!.maxVersionsPerProject) throw new Error('VERSION_QUOTA_EXCEEDED');
@@ -360,6 +377,7 @@ async function publish(input:Omit<PublishInput,'buffer'>, bytes:number, extract:
     ]);
     });
     } catch(error) { fs.rmSync(verDir,{recursive:true,force:true}); throw error; }
+    invalidateProject(existing.id);
 
     const finalizePrd = () => regeneratePrdPreservingManual(db,existing,nextVer);
 
@@ -385,8 +403,10 @@ export async function revertVersion(db: DbAdapter, userId: string, projectId: st
     throw error;
   });
   if (!sourceDir.startsWith(projectDir + path.sep)) throw new Error('VERSION_NOT_FOUND');
-  const entries = completeEntries(source.file_manifest_json);
-  const targetManifest = entries && source.manifest_sha256 ? {allEntries:entries,manifestSha256:source.manifest_sha256} : await buildFileManifest(sourceDir);
+  const entries = completeEntries(source.file_manifest_json) ?? await indexedVersionFiles(db,projectId,targetVersion);
+  const targetManifest = entries.length && source.manifest_sha256 ? {allEntries:entries,manifestSha256:source.manifest_sha256} : await buildFileManifest(sourceDir);
+  await deduplicateDirectory(sourceDir,targetManifest.allEntries);
+  const hashes = new Map(targetManifest.allEntries.map(entry => [entry.path,entry.sha256]));
   const dir = path.join(projectDir,`version-${crypto.randomUUID()}`);
   let createdDir: string | undefined;
   try {
@@ -394,10 +414,15 @@ export async function revertVersion(db: DbAdapter, userId: string, projectId: st
     createdDir = dir;
     await walkVersionFiles(sourceDir,async (name,original) => {
       const destination = path.join(dir,name);
-      await fs.promises.mkdir(path.dirname(destination),{recursive:true});
-      await fs.promises.link(original,destination).catch(() => fs.promises.copyFile(original,destination,fs.constants.COPYFILE_EXCL));
+      const sha = hashes.get(name);
+      if (!sha) throw new Error('VERSION_MANIFEST_MISMATCH');
+      if (CONFIG.CAS_DEDUP_ENABLED) await materializeFromObject(sha,destination,original);
+      else {
+        await fs.promises.mkdir(path.dirname(destination),{recursive:true});
+        await fs.promises.copyFile(original,destination,fs.constants.COPYFILE_EXCL);
+      }
     });
-    return await db.transaction(async session => {
+    const versionNum = await db.transaction(async session => {
       const lock = db.engine === 'postgres' ? ' FOR UPDATE' : '';
       if (lock) await session.get('SELECT id FROM users WHERE id=? FOR UPDATE',[userId]);
       const project = await session.get(projectQuery + lock,[projectId,userId]);
@@ -407,7 +432,8 @@ export async function revertVersion(db: DbAdapter, userId: string, projectId: st
       if (!target || target.id !== source.id || target.storage_dir !== source.storage_dir) throw new Error('VERSION_NOT_FOUND');
       const count = await session.get('SELECT MAX(version_num) AS latest,COUNT(CASE WHEN is_purged=FALSE THEN 1 END) AS kept FROM project_versions WHERE project_id=?',[projectId]);
       if (Number(count?.kept) >= quota.maxVersionsPerProject) throw new Error('VERSION_QUOTA_EXCEEDED');
-      await checkStorage(session,userId,quota,Number(target.size_bytes));
+      await recordVersionFiles(session,projectId,targetVersion,targetManifest.allEntries);
+      await checkStorage(session,userId,quota,targetManifest.allEntries,true);
       const versionNum = Number(count?.latest) + 1, now = Date.now();
       await session.run(`INSERT INTO project_versions(id,project_id,version_num,storage_dir,created_at,rollback_target_version,
         entry_file,original_filename,file_count,size_bytes,panorama_json,dom_digest_json,file_manifest_json,manifest_sha256,archive_sha256,scan_status,scan_detail,skipped_json)
@@ -415,9 +441,11 @@ export async function revertVersion(db: DbAdapter, userId: string, projectId: st
         FROM project_versions WHERE id=?`,[crypto.randomUUID(),versionNum,dir,now,targetVersion,target.id]);
       await recordCommit(session,projectId,versionNum,project.current_version,targetManifest,{sourceChannel:'rollback',commitTitle:commitTitle?.trim() || `回滚至 v${targetVersion}`,
         changelog:changelog?.trim() || `恢复 v${targetVersion} 的原型内容（原提交：${target.commit_title || target.changelog || target.original_filename}）`});
-      await session.run('UPDATE projects SET current_version=?,updated_at=?,total_storage_bytes=(SELECT SUM(size_bytes) FROM project_versions WHERE project_id=? AND is_purged=FALSE) WHERE id=?',[versionNum,now,projectId,projectId]);
+      await session.run('UPDATE projects SET current_version=?,updated_at=?,total_storage_bytes=? WHERE id=?',[versionNum,now,await computeProjectPhysicalBytes(session,projectId),projectId]);
       return versionNum;
     });
+    invalidateProject(projectId);
+    return versionNum;
   } catch (error) {
     if (createdDir) await fs.promises.rm(createdDir,{recursive:true,force:true}).catch(() => {});
     throw error;

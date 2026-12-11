@@ -4,6 +4,7 @@ import { Client, Pool } from 'pg';
 import { EventEmitter } from 'events';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import { CONFIG } from './config';
+import { createVersionFilesTable, markVersionFilesReady, resetVersionFilesReady } from './storage/cas';
 
 export interface DbSession {
   query<T = Record<string, any>>(sql: string, params?: any[]): Promise<T[]>;
@@ -15,6 +16,7 @@ export interface DbAdapter extends DbSession {
   engine: 'postgres' | 'sqlite';
   transaction<T>(fn: (session: DbSession) => Promise<T>): Promise<T>;
   flush(): void;
+  snapshotSqliteFile?(): Promise<Buffer>;
   close(): Promise<void>;
 }
 
@@ -253,6 +255,8 @@ const INDEXES = [
 ].map(([table, columns]) => `CREATE INDEX IF NOT EXISTS idx_${table}_${columns.replace(/,/g, '_')} ON ${table}(${columns})`);
 const shareKeyIndex = 'idx_projects_source_pull_key_hash';
 INDEXES.push(`CREATE UNIQUE INDEX IF NOT EXISTS ${shareKeyIndex} ON projects(source_pull_key_hash) WHERE source_pull_key_hash IS NOT NULL`);
+INDEXES.push('CREATE INDEX IF NOT EXISTS idx_project_versions_purged ON project_versions(project_id,is_purged)',
+  'CREATE INDEX IF NOT EXISTS idx_projects_owner_status ON projects(owner_id,status,updated_at)');
 
 const gib = 1024 ** 3;
 export const AI_SCENE_KEYS = ['pin_analyze','prd_generate','qa','owner_review'] as const;
@@ -297,7 +301,8 @@ const COLUMN_MIGRATIONS: Array<{ table: string; column: string; sqlType: string 
       'share_toolbar_enabled BOOLEAN NOT NULL DEFAULT TRUE','share_ai_chat_enabled BOOLEAN NOT NULL DEFAULT TRUE',
       'source_pull_enabled BOOLEAN NOT NULL DEFAULT TRUE','source_pull_key_hash VARCHAR(64)','source_pull_key_prefix VARCHAR(16)',
       'source_pull_key_created_at BIGINT','source_pull_key_last_used_at BIGINT'],
-    project_versions: ['archive_sha256 TEXT','is_purged BOOLEAN NOT NULL DEFAULT FALSE','scan_status TEXT','scan_detail TEXT','size_bytes BIGINT',
+    project_versions: ['page_count INTEGER','requirement_count INTEGER','requirements_brief_json TEXT','diff_summary_json TEXT',
+      'archive_sha256 TEXT','is_purged BOOLEAN NOT NULL DEFAULT FALSE','scan_status TEXT','scan_detail TEXT','size_bytes BIGINT',
       "source_channel TEXT DEFAULT 'web'",'parent_version_num INTEGER','commit_title TEXT','file_manifest_json TEXT','diff_json TEXT','manifest_sha256 TEXT','rollback_target_version INTEGER'],
     review_pins: ['author_ip_masked TEXT',"moderation_status TEXT DEFAULT 'visible'",'is_hidden BOOLEAN NOT NULL DEFAULT FALSE','deleted_at BIGINT','risk_score INTEGER DEFAULT 0','author_user_id TEXT'],
     visit_logs: ['visited_at BIGINT','referer_domain TEXT','is_bot BOOLEAN NOT NULL DEFAULT FALSE','ip_masked TEXT'],
@@ -313,7 +318,7 @@ const BOOL_COLS = new Set(['is_verified', 'used', 'passcode_enabled', 'watermark
   'custom_slug_allowed','custom_domain_allowed','brand_badge_forced','hide_badge_allowed','is_active','hide_brand_badge',
   'is_purged','is_hidden','is_bot','stepup_verified','success','pending_apply','is_local','is_default','enabled','source_pull_enabled']);
 const NUM_COLS = new Set([
-  'expected_bytes','max_bytes','user_token_version',
+  'bytes','page_count','requirement_count','expected_bytes','max_bytes','user_token_version',
   'last_used_at','revoked_at','source_pull_key_created_at','source_pull_key_last_used_at','owner_banned_until','owner_deleted_at',
   'temperature','max_tokens','timeout_ms','last_test_latency_ms','last_test_at',
   'created_at', 'last_login_at', 'last_totp_step', 'expires_at', 'updated_at', 'visited_at',
@@ -347,6 +352,12 @@ function toPgSql(sql: string): string {
   return sql.replace(/\?/g, () => `$${++idx}`);
 }
 
+function mutatesProject(sql: string): boolean {
+  if (/^\s*(SELECT|PRAGMA|EXPLAIN|CREATE|ALTER)\b/i.test(sql)) return false;
+  return /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:ONLY\s+)?(?:[\w"`]+\.)?["`\[]?(?:projects|project_versions)\b/i.test(sql)
+    && !/^\s*UPDATE\s+projects\s+SET\s+(?:total_views|source_pull_key_last_used_at)\s*=\s*[^,;]+?(?:\s+WHERE\s+[^;]+)?;?\s*$/i.test(sql);
+}
+
 class PostgresAdapter implements DbAdapter {
   engine: 'postgres' = 'postgres';
   private pool: Pool;
@@ -361,6 +372,7 @@ class PostgresAdapter implements DbAdapter {
     await this.transaction(async session => {
       await session.run('SELECT pg_advisory_xact_lock(60311491)');
       for (const stmt of SCHEMA_STATEMENTS) await session.run(stmt);
+      await createVersionFilesTable(session);
       await session.run('UPDATE ai_models SET is_local=COALESCE(is_local,FALSE),is_default=COALESCE(is_default,FALSE),enabled=COALESCE(enabled,FALSE) WHERE is_local IS NULL OR is_default IS NULL OR enabled IS NULL');
       await session.run('ALTER TABLE ai_models ALTER COLUMN is_local SET NOT NULL, ALTER COLUMN is_default SET NOT NULL, ALTER COLUMN enabled SET NOT NULL');
       await session.run(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='ai_scene_bindings'::regclass AND conname='ai_scene_bindings_mode_check') THEN
@@ -384,6 +396,11 @@ class PostgresAdapter implements DbAdapter {
         await session.run(`DROP INDEX ${shareKeyIndex}`);
       }
       for (const stmt of INDEXES) await session.run(stmt);
+      await session.run(`CREATE OR REPLACE FUNCTION lingo_clear_diff_summary() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.diff_summary_json := NULL; RETURN NEW; END; $$`);
+      await session.run('DROP TRIGGER IF EXISTS lingo_clear_diff_summary ON project_versions');
+      await session.run(`CREATE TRIGGER lingo_clear_diff_summary BEFORE UPDATE OF diff_json ON project_versions
+        FOR EACH ROW WHEN (OLD.diff_json IS NOT NULL AND NEW.diff_json IS NULL AND NEW.version_num > 1) EXECUTE FUNCTION lingo_clear_diff_summary()`);
       if (!await session.get("SELECT 1 FROM pg_trigger WHERE tgrelid='admin_audit_logs'::regclass AND tgname='lingo_audit_append_only'")) {
         await session.run(`CREATE OR REPLACE FUNCTION lingo_reject_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN RAISE EXCEPTION 'admin audit logs are append only'; END; $$`);
@@ -393,30 +410,44 @@ class PostgresAdapter implements DbAdapter {
       for (const seed of PLAN_SEEDS) await session.run(SEED_SQL, seed);
       for (const key of AI_SCENE_KEYS) await session.run(SCENE_SEED_SQL,[key,Date.now()]);
     });
+    markVersionFilesReady();
     this.listener = new Client({ connectionString: CONFIG.DATABASE_URL, connectionTimeoutMillis: CONFIG.PG_POOL_CONNECT_TIMEOUT_MS });
-    this.listener.on('notification', message => dbEvents.emit('config', Number(message.payload)));
+    this.listener.on('notification', message => {
+      if (message.channel === 'lingo_projects') dbEvents.emit('project_mutated', message.payload || undefined);
+      if (message.channel === 'lingo_configs') dbEvents.emit('config', Number(message.payload));
+    });
     this.listener.on('error', () => console.warn('配置通知连接中断，缓存使用 5 秒 TTL'));
     await this.listener.connect();
     await this.listener.query('LISTEN lingo_configs');
+    await this.listener.query('LISTEN lingo_projects');
   }
 
   flush() {}
 
   async transaction<T>(fn: (session: DbSession) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
-    const query = async <Row>(sql: string, params: any[] = []) =>
-      (await client.query(toPgSql(sql), params)).rows.map(row => normalizeRow<Row>(row));
+    let mutated = false;
+    const execute = async (sql: string, params?: any[]) => {
+      const result = await client.query(toPgSql(sql), params);
+      mutated ||= mutatesProject(sql);
+      return result;
+    };
+    const query = async <Row>(sql: string, params?: any[]) => (await execute(sql, params)).rows.map(row => normalizeRow<Row>(row));
+    let result: T;
     try {
       await client.query('BEGIN');
-      const result = await fn({query, get: async <Row>(sql: string, params?: any[]) => (await query<Row>(sql, params))[0] ?? null,
-        run: async (sql, params) => { await client.query(toPgSql(sql), params); }});
+      result = await fn({query, get: async <Row>(sql: string, params?: any[]) => (await query<Row>(sql, params))[0] ?? null,
+        run: async (sql, params) => { await execute(sql, params); }});
+      if (mutated) await client.query("SELECT pg_notify('lingo_projects', '')");
       await client.query('COMMIT');
-      return result;
-    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; }
     finally { client.release(); }
+    if (mutated) dbEvents.emit('project_mutated');
+    return result;
   }
 
   async query<T = Record<string, any>>(sql: string, params: any[] = []): Promise<T[]> {
+    if (mutatesProject(sql)) return this.transaction(session => session.query<T>(sql, params));
     const res = await this.pool.query(toPgSql(sql), params);
     return res.rows.map(r => normalizeRow<T>(r));
   }
@@ -427,6 +458,7 @@ class PostgresAdapter implements DbAdapter {
   }
 
   async run(sql: string, params: any[] = []): Promise<void> {
+    if (mutatesProject(sql)) return this.transaction(session => session.run(sql, params));
     await this.pool.query(toPgSql(sql), params);
   }
 
@@ -437,16 +469,16 @@ class PostgresAdapter implements DbAdapter {
   }
 }
 
-export class SqliteAdapter implements DbAdapter {
+abstract class SqliteBase implements DbAdapter {
   engine: 'sqlite' = 'sqlite';
-  private db!: SqlJsDatabase;
-  private dbFile: string;
-  private timer?: NodeJS.Timeout;
-  private dirty = false;
-  private generation = 0;
-  private transactionOpen = false;
+  protected abstract db: { run(sql: string, params?: any[]): unknown; close(): unknown };
+  protected abstract open(): Promise<void>;
+  protected abstract read<T>(sql: string, params?: any[]): T[];
+  abstract flush(): void;
+  protected scheduleFlush() {}
+  protected async drainWrites() {}
+  protected transactionOpen = false;
   private queue = Promise.resolve();
-  private pendingWrites = new Set<Promise<void>>();
 
   private exclusive<T>(work: () => T | Promise<T>): Promise<T> {
     const result = this.queue.then(work);
@@ -454,36 +486,28 @@ export class SqliteAdapter implements DbAdapter {
     return result;
   }
 
-  constructor(dbFile: string) {
-    this.dbFile = dbFile;
+  constructor(protected dbFile: string) {}
+
+  snapshotSqliteFile(): Promise<Buffer> {
+    return this.exclusive(() => {
+      this.flush();
+      return fs.readFileSync(this.dbFile);
+    });
   }
 
   async init() {
     fs.mkdirSync(path.dirname(this.dbFile), { recursive: true });
-    const SQL = await initSqlJs();
-    if (fs.existsSync(this.dbFile)) {
-      const buf = fs.readFileSync(this.dbFile);
-      this.db = new SQL.Database(buf);
-    } else {
-      this.db = new SQL.Database();
-    }
+    await this.open();
     for (const stmt of SCHEMA_STATEMENTS) {
       this.db.run(stmt.replace(/\bBOOLEAN\b/g, 'INTEGER'));
     }
     const existingColsByTable = new Map<string, Set<string>>();
+    await createVersionFilesTable(this);
+    markVersionFilesReady();
     for (const m of COLUMN_MIGRATIONS) {
       let existingCols = existingColsByTable.get(m.table);
       if (!existingCols) {
-        existingCols = new Set<string>();
-        const infoStmt = this.db.prepare(`PRAGMA table_info(${m.table})`);
-        try {
-          while (infoStmt.step()) {
-            const row = infoStmt.getAsObject() as Record<string, any>;
-            if (typeof row.name === 'string') existingCols.add(row.name.toLowerCase());
-          }
-        } finally {
-          infoStmt.free();
-        }
+        existingCols = new Set(this.read<{name:string}>(`PRAGMA table_info(${m.table})`).map(row => row.name.toLowerCase()));
         existingColsByTable.set(m.table, existingCols);
       }
       if (!existingCols.has(m.column.toLowerCase())) {
@@ -503,6 +527,10 @@ export class SqliteAdapter implements DbAdapter {
       this.db.run(`DROP INDEX ${shareKeyIndex}`);
     }
     for (const stmt of INDEXES) this.db.run(stmt);
+    this.db.run('DROP TRIGGER IF EXISTS lingo_clear_diff_summary');
+    this.db.run(`CREATE TRIGGER lingo_clear_diff_summary AFTER UPDATE OF diff_json ON project_versions
+      WHEN OLD.diff_json IS NOT NULL AND NEW.diff_json IS NULL AND NEW.version_num > 1 AND NEW.diff_summary_json IS NOT NULL BEGIN
+      UPDATE project_versions SET diff_summary_json=NULL WHERE id=NEW.id; END`);
     this.db.run('UPDATE ai_models SET is_local=COALESCE(is_local,FALSE),is_default=COALESCE(is_default,FALSE),enabled=COALESCE(enabled,FALSE) WHERE is_local IS NULL OR is_default IS NULL OR enabled IS NULL');
     for (const operation of ['INSERT','UPDATE']) {
       this.db.run(`CREATE TRIGGER IF NOT EXISTS ai_model_flags_${operation} BEFORE ${operation} ON ai_models
@@ -517,7 +545,7 @@ export class SqliteAdapter implements DbAdapter {
       BEGIN SELECT RAISE(ABORT,'review pin content exceeds 1000 characters'); END`);
     for (const seed of PLAN_SEEDS) this.db.run(SEED_SQL, this.sanitizeParams(seed));
     for (const key of AI_SCENE_KEYS) this.db.run(SCENE_SEED_SQL,[key,Date.now()]);
-    this.dirty = true;
+    this.scheduleFlush();
     this.flush();
     process.on('exit', this.onExit);
     process.once('SIGINT', this.onSignal);
@@ -525,13 +553,7 @@ export class SqliteAdapter implements DbAdapter {
   }
 
   private migrateNullableUserPhone() {
-    const columns: Array<{ name: string; notnull: number }> = [];
-    const info = this.db.prepare('PRAGMA table_info(users)');
-    try {
-      while (info.step()) columns.push(info.getAsObject() as { name: string; notnull: number });
-    } finally {
-      info.free();
-    }
+    const columns = this.read<{name:string; notnull:number}>('PRAGMA table_info(users)');
     if (!columns.some(column => column.name === 'phone' && column.notnull === 1)) return;
 
     const userColumns = columns.map(column => `"${column.name.replace(/"/g, '""')}"`).join(', ');
@@ -562,9 +584,92 @@ export class SqliteAdapter implements DbAdapter {
   };
 
   private onExit = () => {
-    if (this.transactionOpen) { this.db.run('ROLLBACK'); this.transactionOpen = false; }
-    this.flush();
+    try {
+      if (this.transactionOpen) { this.db.run('ROLLBACK'); this.transactionOpen = false; }
+      this.flush();
+    } catch (error) { console.warn('SQLite exit flush skipped:', String(error)); }
   };
+
+  protected sanitizeParams(params: any[]): any[] {
+    return params.map(value => typeof value === 'boolean' ? Number(value) : value ?? null);
+  }
+
+  query<T = Record<string, any>>(sql: string, params?: any[]) {
+    return this.exclusive(() => {
+      const rows = this.read<T>(sql, params);
+      if (mutatesProject(sql)) dbEvents.emit('project_mutated');
+      return rows;
+    });
+  }
+
+  transaction<T>(fn: (session: DbSession) => Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      this.db.run('BEGIN IMMEDIATE');
+      this.transactionOpen = true;
+      let mutated = false;
+      const query = async <Row>(sql: string, params?: any[]) => {
+        const rows = this.read<Row>(sql, params);
+        mutated ||= mutatesProject(sql);
+        return rows;
+      };
+      let result: T;
+      try {
+        result = await fn({query, get: async <Row>(sql:string, params?:any[]) => (await query<Row>(sql,params))[0] ?? null,
+          run: async (sql, params = []) => { this.db.run(sql, this.sanitizeParams(params)); mutated ||= mutatesProject(sql); }});
+        this.db.run('COMMIT');
+      } catch (error) { try { this.db.run('ROLLBACK'); } catch {} throw error; }
+      finally { this.transactionOpen = false; }
+      this.scheduleFlush();
+      if (mutated) dbEvents.emit('project_mutated');
+      return result;
+    });
+  }
+
+  async get<T = Record<string, any>>(sql: string, params?: any[]): Promise<T | null> {
+    return (await this.query<T>(sql, params))[0] ?? null;
+  }
+
+  run(sql: string, params: any[] = []): Promise<void> {
+    return this.exclusive(() => {
+      this.db.run(sql, this.sanitizeParams(params));
+      this.scheduleFlush();
+      if (mutatesProject(sql)) dbEvents.emit('project_mutated');
+    });
+  }
+
+  close(): Promise<void> {
+    return this.exclusive(async () => {
+      await this.drainWrites();
+      try { this.flush(); } finally {
+        this.db.close();
+        process.off('exit', this.onExit);
+        process.off('SIGINT', this.onSignal);
+        process.off('SIGTERM', this.onSignal);
+        resetInstance(this);
+      }
+    });
+  }
+}
+
+export class SqliteAdapter extends SqliteBase {
+  protected db!: SqlJsDatabase;
+  private timer?: NodeJS.Timeout;
+  private dirty = false;
+  private generation = 0;
+  private pendingWrites = new Set<Promise<void>>();
+
+  protected async open() {
+    const SQL = await initSqlJs();
+    this.db = new SQL.Database(fs.existsSync(this.dbFile) ? fs.readFileSync(this.dbFile) : undefined);
+    this.db.run('PRAGMA foreign_keys = ON');
+  }
+
+  private exportImage() {
+    try { return this.db.export(); }
+    finally { this.db.run('PRAGMA foreign_keys = ON'); }
+  }
+
+  protected async drainWrites() { await Promise.all(this.pendingWrites); }
 
   flush() {
     if (this.transactionOpen) return;
@@ -572,14 +677,14 @@ export class SqliteAdapter implements DbAdapter {
     this.timer = undefined;
     if (!this.dirty && !this.pendingWrites.size) return;
     ++this.generation;
-    const data = this.db.export();
+    const data = this.exportImage();
     const tmp = `${this.dbFile}.tmp`;
     fs.writeFileSync(tmp, Buffer.from(data));
     fs.renameSync(tmp, this.dbFile);
     this.dirty = false;
   }
 
-  private scheduleFlush() {
+  protected scheduleFlush() {
     this.dirty = true;
     if (this.timer) return;
     this.timer = setTimeout(() => {
@@ -587,7 +692,7 @@ export class SqliteAdapter implements DbAdapter {
       if (this.transactionOpen) { this.scheduleFlush(); return; }
       const generation = ++this.generation;
       const tmp = `${this.dbFile}.${generation}.tmp`;
-      const data = Buffer.from(this.db.export());
+      const data = Buffer.from(this.exportImage());
       this.dirty = false;
       const write = fs.promises.writeFile(tmp, data).then(() => {
         if (this.generation === generation) fs.renameSync(tmp, this.dbFile);
@@ -600,11 +705,7 @@ export class SqliteAdapter implements DbAdapter {
     }, 150);
   }
 
-  private sanitizeParams(params: any[]): any[] {
-    return params.map(p => (typeof p === 'boolean' ? (p ? 1 : 0) : p === undefined ? null : p));
-  }
-
-  private read<T>(sql: string, params: any[] = []): T[] {
+  protected read<T>(sql: string, params: any[] = []): T[] {
     const stmt = this.db.prepare(sql);
     try {
       stmt.bind(this.sanitizeParams(params));
@@ -615,52 +716,53 @@ export class SqliteAdapter implements DbAdapter {
     } finally { stmt.free(); }
   }
 
-  query<T = Record<string, any>>(sql: string, params?: any[]) {
-    return this.exclusive(() => this.read<T>(sql, params));
-  }
+}
 
-  transaction<T>(fn: (session: DbSession) => Promise<T>): Promise<T> {
-    return this.exclusive(async () => {
-      this.db.run('BEGIN IMMEDIATE');
-      this.transactionOpen = true;
+export class BetterSqliteAdapter extends SqliteBase {
+  private handle!: { exec(sql:string):void; prepare(sql:string):{ reader:boolean; all(params:any[]):Record<string,any>[]; run(params:any[]):unknown }; pragma(sql:string, options?:{simple:boolean}):any; close():void };
+  protected db = {
+    run: (sql:string, params?:any[]) => {
+      if (!params?.length) return this.handle.exec(sql);
+      const stmt = this.handle.prepare(sql);
+      if (stmt.reader) stmt.all(params); else stmt.run(params);
+    },
+    close: () => this.handle.close()
+  };
+
+  protected async open() {
+    this.handle = new (require('better-sqlite3'))(this.dbFile);
+    try {
+      this.handle.pragma('busy_timeout = 5000');
       try {
-        const result = await fn({query: async <Row>(sql: string, params?: any[]) => this.read<Row>(sql, params),
-          get: async <Row>(sql: string, params?: any[]) => this.read<Row>(sql, params)[0] ?? null,
-          run: async (sql, params = []) => { this.db.run(sql, this.sanitizeParams(params)); }});
-        this.db.run('COMMIT');
-        this.scheduleFlush();
-        return result;
-      } catch (error) { this.db.run('ROLLBACK'); throw error; }
-      finally { this.transactionOpen = false; }
-    });
+        if (this.handle.pragma('auto_vacuum',{simple:true}) !== 2) this.handle.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM');
+      } catch (error) {
+        if (!['SQLITE_FULL','SQLITE_BUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        console.warn('[HIGH] SQLite incremental auto-vacuum migration deferred:', String(error));
+      }
+      this.handle.pragma('journal_mode = WAL');
+      this.handle.pragma('synchronous = NORMAL');
+      this.handle.pragma('foreign_keys = ON');
+      this.handle.pragma('mmap_size = 134217728');
+      this.handle.pragma('cache_size = -32000');
+      this.handle.pragma('temp_store = MEMORY');
+    } catch (error) { this.handle.close(); throw error; }
   }
 
-  async get<T = Record<string, any>>(sql: string, params: any[] = []): Promise<T | null> {
-    const rows = await this.query<T>(sql, params);
-    return rows[0] || null;
+  protected read<T>(sql: string, params: any[] = []): T[] {
+    const stmt = this.handle.prepare(sql), values = this.sanitizeParams(params);
+    if (!stmt.reader) { stmt.run(values); return []; }
+    return stmt.all(values).map(row => normalizeRow<T>(row));
   }
 
-  async run(sql: string, params: any[] = []): Promise<void> {
-    await this.exclusive(() => { this.db.run(sql, this.sanitizeParams(params)); this.scheduleFlush(); });
-  }
-
-  async close(): Promise<void> {
-    await this.exclusive(async () => {
-      await Promise.all(this.pendingWrites);
-      this.flush();
-      this.db.close();
-      process.off('exit', this.onExit);
-      process.off('SIGINT', this.onSignal);
-      process.off('SIGTERM', this.onSignal);
-      resetInstance(this);
-    });
+  flush() {
+    if (this.handle.pragma('wal_checkpoint(TRUNCATE)')[0].busy) throw new Error('SQLite WAL checkpoint busy');
   }
 }
 
 let dbInstance: DbAdapter | null = null;
 let initializing: Promise<DbAdapter> | undefined;
 export const dbEvents = new EventEmitter();
-function resetInstance(adapter: DbAdapter) { if (dbInstance === adapter) { dbInstance = null; initializing = undefined; } }
+function resetInstance(adapter: DbAdapter) { if (!dbInstance || dbInstance === adapter) { resetVersionFilesReady(); dbInstance = null; initializing = undefined; } }
 export function flushDb() { dbInstance?.flush(); }
 export const flush = flushDb;
 
@@ -676,6 +778,13 @@ async function initialize(): Promise<DbAdapter> {
     dbInstance = pg;
   } else {
     const sqlitePath = path.join(CONFIG.DATA_DIR, 'lingo.sqlite');
+    if (CONFIG.SQLITE_ENGINE !== 'sqljs') {
+      const native = new BetterSqliteAdapter(sqlitePath);
+      try { await native.init(); return dbInstance = native; } catch (error) {
+        if (!['MODULE_NOT_FOUND','ERR_DLOPEN_FAILED'].includes((error as NodeJS.ErrnoException).code ?? '') && !/Could not locate the bindings file/i.test(String(error))) throw error;
+        console.warn('[HIGH] better-sqlite3 unavailable; falling back to sql.js:', String(error));
+      }
+    }
     const sq = new SqliteAdapter(sqlitePath);
     await sq.init();
     dbInstance = sq;

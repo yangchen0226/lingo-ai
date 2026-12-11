@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   PanoramaNode,
   PanoramaRequirement,
@@ -8,9 +8,51 @@ import {
 } from './api';
 import { I18N, Lang } from './i18n';
 import { Icon } from './Icons';
-import { GitVersionTimeline } from './GitVersionTimeline';
+import { GitVersionTimeline, prefetchVersionDiff } from './GitVersionTimeline';
 
 export type CanvasRailTab = 'structure' | 'git';
+
+const HOVER_INTENT_MS = 130;
+const MAX_PREFETCHED_PAGE_HINTS = 16;
+const prefetchedPageLinks = new Map<string, HTMLLinkElement>();
+
+export function clearPagePrefetchHints(): void {
+  for (const el of prefetchedPageLinks.values()) {
+    el.remove();
+  }
+  prefetchedPageLinks.clear();
+}
+
+function hintPrefetchPageUrl(rawUrl: string | null | undefined): void {
+  if (!rawUrl || typeof document === 'undefined' || typeof window === 'undefined') return;
+  let normalized: string;
+  try {
+    const parsed = new URL(rawUrl, window.location.href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    normalized = parsed.toString();
+  } catch {
+    return;
+  }
+  const existing = prefetchedPageLinks.get(normalized);
+  if (existing) {
+    prefetchedPageLinks.delete(normalized);
+    prefetchedPageLinks.set(normalized, existing);
+    return;
+  }
+  while (prefetchedPageLinks.size >= MAX_PREFETCHED_PAGE_HINTS) {
+    const oldest = prefetchedPageLinks.entries().next().value;
+    if (!oldest) break;
+    oldest[1].remove();
+    prefetchedPageLinks.delete(oldest[0]);
+  }
+  const link = document.createElement('link');
+  link.rel = 'prefetch';
+  link.as = 'document';
+  link.href = normalized;
+  link.dataset.lingoPrefetch = '1';
+  document.head.appendChild(link);
+  prefetchedPageLinks.set(normalized, link);
+}
 
 export interface CanvasSidebarProps {
   project: ProjectDetail;
@@ -28,6 +70,7 @@ export interface CanvasSidebarProps {
   uploading: boolean;
   mobileOpen: boolean;
   lang: Lang;
+  getPagePrefetchUrl?: (pagePath: string) => string | null;
   onChangeRailTab: (tab: CanvasRailTab) => void;
   onCloseMobile: () => void;
   onCopyShareUrl: () => void;
@@ -67,6 +110,7 @@ export function CanvasSidebar({
   uploading,
   mobileOpen,
   lang,
+  getPagePrefetchUrl,
   onChangeRailTab,
   onCloseMobile,
   onCopyShareUrl,
@@ -90,6 +134,42 @@ export function CanvasSidebar({
     isHistoricalPreview && previewVersion !== null ? previewVersion : project.currentVersion;
 
   const [expandedReqs, setExpandedReqs] = useState<Record<string, boolean>>({});
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+      hoverPrefetchTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => cancelHoverPrefetch();
+  }, []);
+
+  const scheduleGitTabPrefetch = () => {
+    if (railTab === 'git') return;
+    cancelHoverPrefetch();
+    const targetVersion = previewVersion ?? project.currentVersion;
+    const pid = project.id;
+    const vCount = project.versions.length;
+    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+      hoverPrefetchTimerRef.current = null;
+      prefetchVersionDiff(pid, targetVersion, vCount);
+    }, HOVER_INTENT_MS);
+  };
+
+  const schedulePageHoverPrefetch = (pagePath: string, isActivePage: boolean) => {
+    if (isActivePage || !getPagePrefetchUrl) return;
+    cancelHoverPrefetch();
+    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+      hoverPrefetchTimerRef.current = null;
+      const url = getPagePrefetchUrl(pagePath);
+      if (url) {
+        hintPrefetchPageUrl(url);
+      }
+    }, HOVER_INTENT_MS);
+  };
 
   // Initialize expanded requirements when project or displayed version changes;
   // afterwards only explicit chevron clicks expand/collapse a requirement group.
@@ -172,7 +252,12 @@ export function CanvasSidebar({
             role="tab"
             aria-selected={railTab === 'git'}
             className={`lg-rail-seg-btn ${railTab === 'git' ? 'active is-git' : ''}`}
-            onClick={() => onChangeRailTab('git')}
+            onMouseEnter={scheduleGitTabPrefetch}
+            onMouseLeave={cancelHoverPrefetch}
+            onClick={() => {
+              cancelHoverPrefetch();
+              onChangeRailTab('git');
+            }}
           >
             <span>{t.canvasRailGit}</span>
             <span className="lg-rail-seg-count">({project.versions.length})</span>
@@ -312,7 +397,10 @@ export function CanvasSidebar({
                                 key={pg.path}
                                 type="button"
                                 className={`lg-rail-page-row ${isActivePage ? 'is-active' : ''}`}
+                                onMouseEnter={() => schedulePageHoverPrefetch(pg.path, isActivePage)}
+                                onMouseLeave={cancelHoverPrefetch}
                                 onClick={() => {
+                                  cancelHoverPrefetch();
                                   onSelectPage(pg.path);
                                   onCloseMobile();
                                 }}
@@ -363,7 +451,10 @@ export function CanvasSidebar({
                           key={pg.path}
                           type="button"
                           className={`lg-rail-page-row ${isActivePage ? 'is-active' : ''}`}
+                          onMouseEnter={() => schedulePageHoverPrefetch(pg.path, isActivePage)}
+                          onMouseLeave={cancelHoverPrefetch}
                           onClick={() => {
+                            cancelHoverPrefetch();
                             onSelectPage(pg.path);
                             onCloseMobile();
                           }}

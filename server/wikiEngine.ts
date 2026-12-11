@@ -5,6 +5,7 @@ import type { DbAdapter, DbSession } from './db';
 import type { PageDomDigest } from './zipEngine';
 import type { PrdRule, ReviewPinRecord } from './aiService';
 import { ensurePanorama } from './requirements';
+import { packJson, unpackJson } from './jsonColumn';
 import { extractRichPrototypeEvidence, readPrototypeFile } from './prototypeEvidence';
 import { parsePrdMarkdown, rulesMarkdown } from './prdSkill';
 
@@ -73,10 +74,12 @@ async function loadInputs(db:DbSession,id:string,version:number):Promise<WikiInp
   const prd=await db.get('SELECT title,rules_json,markdown_zh,generated_by FROM prd_documents WHERE project_id=? AND based_on_version=?',[id,version]);
   const pins=await db.query<ReviewPinRecord>('SELECT * FROM review_pins WHERE project_id=? AND is_hidden=FALSE AND deleted_at IS NULL ORDER BY pin_index',[id]);
   const ids=new Set(pins.map(pin=>`rule-pin-${pin.id}`));
-  const existingRules = (JSON.parse(prd?.rules_json || '[]') as PrdRule[]).filter(rule => !rule.id.startsWith('rule-pin-') || ids.has(rule.id));
+  const allRules = unpackJson<PrdRule[]>(prd?.rules_json,[]);
+  const domDigest = unpackJson<PageDomDigest[]>(row.dom_digest_json,[]);
+  const existingRules = allRules.filter(rule => !rule.id.startsWith('rule-pin-') || ids.has(rule.id));
   let rules = existingRules;
-  if (prd?.generated_by === 'manual' && prd.markdown_zh && existingRules.length === JSON.parse(prd.rules_json || '[]').length && prd.markdown_zh !== rulesMarkdown(prd.title, existingRules)) {
-    const parsed = parsePrdMarkdown(prd.markdown_zh, JSON.parse(row.dom_digest_json).map((page: PageDomDigest) => page.path));
+  if (prd?.generated_by === 'manual' && prd.markdown_zh && existingRules.length === allRules.length && prd.markdown_zh !== rulesMarkdown(prd.title, existingRules)) {
+    const parsed = parsePrdMarkdown(prd.markdown_zh, domDigest.map(page => page.path));
     if (parsed.length) {
       const pinRules = existingRules.filter(rule => rule.id.startsWith('rule-pin-'));
       rules = [
@@ -90,24 +93,25 @@ async function loadInputs(db:DbSession,id:string,version:number):Promise<WikiInp
       ];
     }
   }
-  return {projectName:row.name,entryFile:row.entry_file,storageDir:row.storage_dir,panorama:row.panorama_json,domDigest:JSON.parse(row.dom_digest_json),prdRules:rules,pins};
+  return {projectName:row.name,entryFile:row.entry_file,storageDir:row.storage_dir,panorama:unpackJson(row.panorama_json,{}),domDigest,prdRules:rules,pins};
 }
 
 export async function compileProjectWiki(db:DbAdapter,projectId:string,versionNum:number,inputs?:WikiInputs) {
   return db.transaction(async session=>{
-    if (db.engine==='postgres') await session.get('SELECT id FROM projects WHERE id=? FOR UPDATE',[projectId]);
+    const project = await session.get(`SELECT current_version FROM projects WHERE id=? AND status<>'deleted' AND deleted_at IS NULL${db.engine==='postgres' ? ' FOR UPDATE' : ''}`,[projectId]);
+    if (Number(project?.current_version) !== versionNum) return [];
     const source=inputs ?? await loadInputs(session,projectId,versionNum);
     if (!source) return [];
     const deduped = new Map<string, WikiPage>();
     for (const page of buildPages(source)) deduped.set(page.slug, page);
     const pages = [...deduped.values()];
     await session.run('DELETE FROM project_wiki_pages WHERE project_id=? AND version_num=?',[projectId,versionNum]);
-    for (const page of pages) await session.run('INSERT INTO project_wiki_pages(project_id,version_num,slug,kind,title,summary,content_md,links_json,source_refs_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',[projectId,versionNum,page.slug,page.kind,page.title,page.summary,page.contentMd,JSON.stringify(page.links),JSON.stringify(page.sourceRefs),page.updatedAt]);
+    for (const page of pages) await session.run('INSERT INTO project_wiki_pages(project_id,version_num,slug,kind,title,summary,content_md,links_json,source_refs_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',[projectId,versionNum,page.slug,page.kind,page.title,page.summary,page.contentMd,packJson(page.links),JSON.stringify(page.sourceRefs),page.updatedAt]);
     return pages;
   });
 }
 const where=' FROM project_wiki_pages WHERE project_id=? AND version_num=?';
-function decode(row:Record<string,any>):WikiPage { return {slug:row.slug,kind:row.kind,title:row.title,summary:row.summary,contentMd:row.content_md,links:JSON.parse(row.links_json),sourceRefs:JSON.parse(row.source_refs_json),updatedAt:Number(row.updated_at)}; }
+function decode(row:Record<string,any>):WikiPage { return {slug:row.slug,kind:row.kind,title:row.title,summary:row.summary,contentMd:row.content_md,links:unpackJson(row.links_json,[]),sourceRefs:JSON.parse(row.source_refs_json),updatedAt:Number(row.updated_at)}; }
 export async function readWikiPage(db:DbSession,id:string,version:number,slug:string) {
   const row=await db.get('SELECT *'+where+' AND slug=?',[id,version,slug]);
   return row ? decode(row) : null;
@@ -118,7 +122,7 @@ export async function ensureProjectWiki(db:DbAdapter,id:string,version:number,in
   return index;
 }
 export async function wikiDirectory(db:DbSession,id:string,version:number) {
-  return (await db.query('SELECT slug,title,kind,summary,links_json,updated_at'+where+' ORDER BY slug',[id,version])).map(row=>({slug:row.slug,title:row.title,kind:row.kind,summary:row.summary,links:JSON.parse(row.links_json),updatedAt:Number(row.updated_at)}));
+  return (await db.query('SELECT slug,title,kind,summary,links_json,updated_at'+where+' ORDER BY slug',[id,version])).map(row=>({slug:row.slug,title:row.title,kind:row.kind,summary:row.summary,links:unpackJson<string[]>(row.links_json,[]),updatedAt:Number(row.updated_at)}));
 }
 export async function listWikiLinks(db:DbSession,id:string,version:number,slug:string) {
   const page=await readWikiPage(db,id,version,slug);

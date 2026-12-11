@@ -133,9 +133,16 @@ async function readState(session:DbSession):Promise<ConfigState> {
 
 let cache: Promise<ConfigState>|undefined;
 let expiresAt = 0;
+let frozenSnapshot: Readonly<{ version: number; values: Readonly<Values> }> | undefined;
+let frozenSnapshotState: ConfigState | undefined;
 const listeners = new Set<(version:number)=>void>();
 let lastNotification = -1;
-export function flushCache():void { cache = undefined; expiresAt = 0; }
+export function flushCache():void {
+  cache = undefined;
+  expiresAt = 0;
+  frozenSnapshot = undefined;
+  frozenSnapshotState = undefined;
+}
 export function onConfigChange(listener:(version:number)=>void):()=>void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
@@ -147,6 +154,13 @@ function notify(version:number) {
   for (const listener of listeners) try { listener(version); } catch { console.warn('配置变更监听回调失败'); }
 }
 dbEvents.on('config',notify);
+function deepFreeze<T>(obj: T): Readonly<T> {
+  if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
+    Object.freeze(obj);
+    for (const val of Object.values(obj as Record<string, unknown>)) deepFreeze(val);
+  }
+  return obj;
+}
 async function cached():Promise<ConfigState> {
   if (cache && expiresAt > Date.now()) return cache;
   expiresAt = Date.now()+5000;
@@ -154,9 +168,24 @@ async function cached():Promise<ConfigState> {
   cache = reading;
   try { return await reading; } catch (error) { if (cache === reading) flushCache(); throw error; }
 }
+export async function getConfigSnapshot(): Promise<Readonly<{ version: number; values: Readonly<Values> }>> {
+  const state = await cached();
+  if (frozenSnapshot && frozenSnapshotState === state) return frozenSnapshot;
+  const resolved: Values = Object.create(null);
+  for (const def of CONFIG_REGISTRY) {
+    resolved[def.key] = structuredClone(effective(def, state.values).value);
+  }
+  frozenSnapshot = Object.freeze({ version: state.version, values: deepFreeze(resolved) });
+  frozenSnapshotState = state;
+  return frozenSnapshot;
+}
 export async function getConfigVersion():Promise<number> { return (await cached()).version; }
 export async function getConfigValue<T=unknown>(key:string):Promise<T> {
   return structuredClone(effective(definition(key),(await cached()).values).value) as T;
+}
+export async function getConfigValueFast<T=unknown>(key:string):Promise<T> {
+  const snap = await getConfigSnapshot();
+  return (key in snap.values ? snap.values[key] : definition(key).defaultValue) as T;
 }
 export function safeOrigin(raw:unknown):string|null {
   try { return new URL(String(raw)).origin; } catch { return null; }

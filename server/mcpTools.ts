@@ -15,6 +15,7 @@ import { consume, failureLockRemaining, registerFailure } from './rateLimit';
 import { hashToken } from './pat';
 import { authenticateShareProject, eligibleShareProject, parseShareRef, projectByShareHash, SHARE_KEY_RE, shareFailureKey, touchShareKeyUsed } from './sharePull';
 import { ensurePanorama, toRequirementBriefs, PanoramaRequirement } from './requirements';
+import { unpackJson } from './jsonColumn';
 import type { PrdRule } from './aiService';
 
 export const MCP_HEAVY_CONCURRENCY = 2;
@@ -199,10 +200,11 @@ async function getProject(ctx:OwnerContext, args:Args) {
     .map(row => ({id:row.id,pagePath:row.page_path,pinIndex:row.pin_index,version:row.version_num,authorName:row.author_name,content:row.content,status:row.status,createdAt:row.created_at}));
   const doc = await db.get('SELECT * FROM prd_documents WHERE project_id=?',[project.id]);
   const pinRules = new Set((await db.query(`SELECT id FROM review_pins WHERE ${visible}`,[project.id])).map(pin => `rule-pin-${pin.id}`));
-  const rules = (JSON.parse(doc?.rules_json || '[]') as PrdRule[]).filter(rule => !rule.id.startsWith('rule-pin-') || pinRules.has(rule.id)).slice(0,80)
+  const allRules = unpackJson<PrdRule[]>(doc?.rules_json, []);
+  const rules = allRules.filter(rule => !rule.id.startsWith('rule-pin-') || pinRules.has(rule.id)).slice(0,80)
     .map(rule => ({id:rule.id,code:rule.code,tag:rule.tag,sourcePage:rule.sourcePage,title:args.lang==='en'?rule.titleEn:rule.titleZh,
       desc:[...(args.lang==='en'?rule.descEn:rule.descZh) || ''].slice(0,1200).join('')}));
-  const markdown=(JSON.parse(doc?.rules_json || '[]') as PrdRule[]).some(rule=>rule.id.startsWith('rule-pin-') && !pinRules.has(rule.id))
+  const markdown=allRules.some(rule=>rule.id.startsWith('rule-pin-') && !pinRules.has(rule.id))
     ? rules.map(rule=>`## ${rule.title}\n\n${rule.desc}`).join('\n\n') : (args.lang==='en'?doc?.markdown_en:doc?.markdown_zh) || '';
   return {id:project.id,slug:project.slug,name:project.name,currentVersion:project.current_version,entryFile:version.entry_file,...overlaySettings(project),
     ...links(ctx.baseUrl,project,version.entry_file,version.version_num),createdAt:project.created_at,updatedAt:project.updated_at,

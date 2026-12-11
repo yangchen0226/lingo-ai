@@ -637,7 +637,8 @@ export interface ProjectDetail {
     generatedBy?: string;
     updatedAt: number;
   };
-  analytics: {
+  domDigest?: PageDomDigest[];
+  analytics?: {
     totalViews: number;
     recentSessions: number;
     mobileRatio: number;
@@ -720,6 +721,16 @@ export interface ApiRequestError extends Error {
   code?: string;
 }
 
+type ListProjectsResult = { quota: QuotaInfo; projects: ProjectSummary[] };
+
+let projectsListEtagCache: { etag: string; data: ListProjectsResult } | null = null;
+let projectsListCacheGen = 0;
+
+export function clearProjectsListCache(): void {
+  projectsListCacheGen += 1;
+  projectsListEtagCache = null;
+}
+
 async function reqJson<T>(url: string, init?: RequestInit & { signal?: AbortSignal }): Promise<T> {
   const signal = init?.signal;
   const res = await fetch(url, {
@@ -772,8 +783,9 @@ export const api = {
 
   getMe: () => reqJson<{ user: UserProfile | null; quota: QuotaInfo | null }>('/api/auth/me'),
 
-  register: (email: string, password: string, nickname?: string, stagingToken?: string) =>
-    reqJson<AuthResponse>('/api/auth/register', {
+  register: (email: string, password: string, nickname?: string, stagingToken?: string) => {
+    clearProjectsListCache();
+    return reqJson<AuthResponse>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify({
         email,
@@ -781,17 +793,20 @@ export const api = {
         ...(nickname ? { nickname } : {}),
         ...(stagingToken ? { stagingToken } : {})
       })
-    }),
+    });
+  },
 
-  passwordLogin: (email: string, password: string, stagingToken?: string) =>
-    reqJson<AuthResponse>('/api/auth/password-login', {
+  passwordLogin: (email: string, password: string, stagingToken?: string) => {
+    clearProjectsListCache();
+    return reqJson<AuthResponse>('/api/auth/password-login', {
       method: 'POST',
       body: JSON.stringify({
         email,
         password,
         ...(stagingToken ? { stagingToken } : {})
       })
-    }),
+    });
+  },
 
   setPassword: (password: string, currentPassword?: string, nickname?: string) =>
     reqJson<{ ok: boolean }>('/api/auth/password/set', {
@@ -799,7 +814,10 @@ export const api = {
       body: JSON.stringify({ currentPassword, password, nickname })
     }),
 
-  logout: () => reqJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logout: () => {
+    clearProjectsListCache();
+    return reqJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
 
   setLang: (lang: 'zh' | 'en') =>
     reqJson<{ ok: boolean }>('/api/auth/lang', {
@@ -812,6 +830,7 @@ export const api = {
     projectId?: string,
     meta?: { name?: string; commitTitle?: string; changelog?: string }
   ) => {
+    clearProjectsListCache();
     const fd = new FormData();
     fd.append('file', file);
     if (projectId) fd.append('projectId', projectId);
@@ -832,8 +851,9 @@ export const api = {
     });
   },
 
-  uploadSample: (projectId?: string) =>
-    reqJson<{
+  uploadSample: (projectId?: string) => {
+    clearProjectsListCache();
+    return reqJson<{
       requiresAuth: boolean;
       stagingToken?: string;
       summary?: StagingSummary;
@@ -841,10 +861,79 @@ export const api = {
     }>('/api/upload/sample', {
       method: 'POST',
       body: JSON.stringify({ projectId })
-    }),
+    });
+  },
 
-  listProjects: () =>
-    reqJson<{ quota: QuotaInfo; projects: ProjectSummary[] }>('/api/projects'),
+  clearProjectsListCache,
+
+  listProjects: async (signal?: AbortSignal): Promise<ListProjectsResult> => {
+    const gen = projectsListCacheGen;
+    const cached = projectsListEtagCache;
+    const fetchList = async (etag?: string): Promise<Response> =>
+      fetch('/api/projects', {
+        credentials: 'include',
+        ...(signal ? { signal } : {}),
+        ...(etag ? { headers: { 'If-None-Match': etag } } : {})
+      });
+
+    let attemptGen = gen;
+    let res = await fetchList(cached?.etag);
+    if (res.status === 304) {
+      if (cached && projectsListCacheGen === attemptGen) {
+        return cached.data;
+      }
+      // Cache was invalidated mid-flight by a mutation/logout; re-fetch without ETag
+      attemptGen = projectsListCacheGen;
+      res = await fetchList();
+    } else if (res.ok && projectsListCacheGen !== attemptGen) {
+      // A mutation/logout occurred while this list request was in flight; re-fetch once
+      // so stale pre-mutation rows cannot overwrite the UI.
+      attemptGen = projectsListCacheGen;
+      res = await fetchList();
+    }
+
+    const rawText = await res.text();
+    if (signal?.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    let data: unknown = {};
+    let parseError: Error | null = null;
+    if (rawText.trim().length > 0) {
+      try {
+        data = JSON.parse(rawText);
+      } catch (err: unknown) {
+        parseError = err instanceof Error ? err : new Error('Invalid JSON response');
+        data = {};
+      }
+    }
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        clearProjectsListCache();
+      }
+      const record =
+        data && typeof data === 'object' ? (data as { message?: string; error?: string }) : {};
+      const err = new Error(record.message || record.error || `HTTP ${res.status}`) as ApiRequestError;
+      err.status = res.status;
+      if (typeof record.error === 'string') {
+        err.code = record.error;
+      }
+      throw err;
+    }
+    if (parseError) {
+      const err = new Error(`Invalid JSON response (HTTP ${res.status})`) as ApiRequestError;
+      err.status = res.status;
+      err.code = 'INVALID_JSON';
+      throw err;
+    }
+    const parsed = data as ListProjectsResult;
+    if (projectsListCacheGen === attemptGen) {
+      const etag = res.headers.get('etag');
+      projectsListEtagCache = etag ? { etag, data: parsed } : null;
+    }
+    return parsed;
+  },
 
   getProject: (id: string, signal?: AbortSignal) =>
     reqJson<{ project: ProjectDetail }>(`/api/projects/${id}`, signal ? { signal } : undefined),
@@ -852,8 +941,10 @@ export const api = {
   getProjectTree: (id: string, signal?: AbortSignal) =>
     reqJson<ProjectTreePayload>(`/api/projects/${id}/tree`, signal ? { signal } : undefined),
 
-  deleteProject: (id: string) =>
-    reqJson<{ ok: boolean; quota: QuotaInfo }>(`/api/projects/${id}`, { method: 'DELETE' }),
+  deleteProject: (id: string) => {
+    clearProjectsListCache();
+    return reqJson<{ ok: boolean; quota: QuotaInfo }>(`/api/projects/${id}`, { method: 'DELETE' });
+  },
 
   updateSettings: (
     id: string,
@@ -871,31 +962,38 @@ export const api = {
       sourcePullEnabled: boolean;
     }>,
     signal?: AbortSignal
-  ) =>
-    reqJson<{ project: ProjectDetail }>(`/api/projects/${id}/settings`, {
+  ) => {
+    clearProjectsListCache();
+    return reqJson<{ project: ProjectDetail }>(`/api/projects/${id}/settings`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
       ...(signal ? { signal } : {})
-    }),
+    });
+  },
 
-  createSourcePullKey: (projectId: string, signal?: AbortSignal) =>
-    reqJson<SourcePullKeyCreated>(
+  createSourcePullKey: (projectId: string, signal?: AbortSignal) => {
+    clearProjectsListCache();
+    return reqJson<SourcePullKeyCreated>(
       `/api/projects/${encodeURIComponent(projectId)}/source-pull-key`,
       { method: 'POST', ...(signal ? { signal } : {}) }
-    ),
+    );
+  },
 
-  revokeSourcePullKey: (projectId: string, signal?: AbortSignal) =>
-    reqJson<SourcePullKeyRevoked>(
+  revokeSourcePullKey: (projectId: string, signal?: AbortSignal) => {
+    clearProjectsListCache();
+    return reqJson<SourcePullKeyRevoked>(
       `/api/projects/${encodeURIComponent(projectId)}/source-pull-key`,
       { method: 'DELETE', ...(signal ? { signal } : {}) }
-    ),
+    );
+  },
 
   rollback: (
     projectId: string,
     targetVersion: number,
     meta?: { commitTitle?: string; changelog?: string }
-  ) =>
-    reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
+  ) => {
+    clearProjectsListCache();
+    return reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
       `/api/projects/${encodeURIComponent(projectId)}/rollback`,
       {
         method: 'POST',
@@ -905,14 +1003,16 @@ export const api = {
           ...(meta?.changelog?.trim() ? { changelog: meta.changelog.trim() } : {})
         })
       }
-    ),
+    );
+  },
 
   rollbackProject: (
     id: string,
     targetVersion: number,
     meta?: { commitTitle?: string; changelog?: string }
-  ) =>
-    reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
+  ) => {
+    clearProjectsListCache();
+    return reqJson<{ project: ProjectDetail; rolledBackTo?: number; newVersion?: number }>(
       `/api/projects/${encodeURIComponent(id)}/rollback`,
       {
         method: 'POST',
@@ -922,7 +1022,8 @@ export const api = {
           ...(meta?.changelog?.trim() ? { changelog: meta.changelog.trim() } : {})
         })
       }
-    ),
+    );
+  },
 
   getVersionDiff: (projectId: string, versionNum: number, signal?: AbortSignal) =>
     reqJson<{ diff: VersionDiffPayload }>(
@@ -934,21 +1035,23 @@ export const api = {
     projectId: string,
     versionNum: number,
     patch: { commitTitle?: string; changelog?: string }
-  ) =>
-    reqJson<{ version: VersionItem }>(
+  ) => {
+    clearProjectsListCache();
+    return reqJson<{ version: VersionItem }>(
       `/api/projects/${encodeURIComponent(projectId)}/versions/${versionNum}`,
       {
         method: 'PATCH',
         body: JSON.stringify(patch)
       }
-    ),
+    );
+  },
 
   getVersionPanorama: (projectId: string, versionNum: number, signal?: AbortSignal) =>
     reqJson<{
       versionNum: number;
       entryFile: string;
       panorama: ProjectDetail['panorama'];
-      domDigest: PageDomDigest[];
+      domDigest?: PageDomDigest[];
     }>(
       `/api/projects/${encodeURIComponent(projectId)}/versions/${versionNum}/panorama`,
       signal ? { signal } : undefined
@@ -957,16 +1060,20 @@ export const api = {
   getVersionDownloadUrl: (projectId: string, versionNum: number) =>
     `/api/projects/${encodeURIComponent(projectId)}/download?version=${versionNum}`,
 
-  updatePinStatus: (projectId: string, pinId: string, status: 'open' | 'resolved' | 'synced') =>
-    reqJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/pins/${pinId}`, {
+  updatePinStatus: (projectId: string, pinId: string, status: 'open' | 'resolved' | 'synced') => {
+    clearProjectsListCache();
+    return reqJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/pins/${pinId}`, {
       method: 'PATCH',
       body: JSON.stringify({ status })
-    }),
+    });
+  },
 
-  markPinsSeen: (projectId: string) =>
-    reqJson<{ ok: boolean; marked: number }>(`/api/projects/${projectId}/pins/mark-seen`, {
+  markPinsSeen: (projectId: string) => {
+    clearProjectsListCache();
+    return reqJson<{ ok: boolean; marked: number }>(`/api/projects/${projectId}/pins/mark-seen`, {
       method: 'POST'
-    }),
+    });
+  },
 
   analyzePin: (projectId: string, pinId: string) =>
     reqJson<{ ok: boolean; pin: ReviewPin }>(`/api/projects/${projectId}/pins/${pinId}/analyze`, {

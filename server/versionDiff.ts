@@ -4,6 +4,8 @@ import path from 'path';
 import type { DbSession } from './db';
 import { CONFIG } from './config';
 import { ensurePanorama } from './requirements';
+import { packJson, unpackJson } from './jsonColumn';
+import { ensureVersionFilesTable } from './storage/cas';
 import type { PageDomDigest } from './zipEngine';
 
 export type SourceChannel = 'web' | 'mcp' | 'sample' | 'rollback' | 'import';
@@ -28,9 +30,6 @@ const limit = 2000;
 const ignored = new Set(['.DS_Store','Thumbs.db','__MACOSX']);
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
-function parsed<T>(raw: unknown, fallback: T): T {
-  try { return (typeof raw === 'string' ? JSON.parse(raw) : raw) ?? fallback; } catch { return fallback; }
-}
 
 export async function checkedStorageDir(storageDir: string) {
   const storageRoot = await fs.promises.realpath(CONFIG.STORAGE_DIR);
@@ -47,7 +46,7 @@ export async function walkVersionFiles(storageDir: string, visit: (relative: str
   const root = await checkedStorageDir(storageDir);
   async function walk(relative: string) {
     for (const entry of await fs.promises.readdir(path.join(root,relative),{withFileTypes:true})) {
-      if (entry.isSymbolicLink() || ignored.has(entry.name)) continue;
+      if (entry.isSymbolicLink() || ignored.has(entry.name) || /\.cas-[0-9a-f]{12}$/.test(entry.name)) continue;
       const name = path.posix.join(relative,entry.name);
       const absolute = path.join(root,name);
       if (await fs.promises.realpath(absolute) !== absolute) throw new Error('INVALID_STORAGE_DIR');
@@ -75,7 +74,7 @@ export async function buildFileManifest(storageDir: string) {
 
 type StoredManifest = FileManifestEntry[] | {entries: FileManifestEntry[]; totalCount: number; truncated: boolean};
 export function completeEntries(raw: unknown) {
-  const stored = parsed<StoredManifest | null>(raw,null);
+  const stored = unpackJson<StoredManifest | null>(raw,null);
   return Array.isArray(stored) ? stored : stored && !stored.truncated ? stored.entries : null;
 }
 
@@ -83,12 +82,18 @@ export function serializeManifest(entries: FileManifestEntry[]) {
   return JSON.stringify(entries.length > limit ? {entries:entries.slice(0,limit),totalCount:entries.length,truncated:true} : entries);
 }
 
+export async function indexedVersionFiles(db: DbSession, projectId: string, versionNum: number) {
+  await ensureVersionFilesTable(db);
+  const rows = await db.query<FileManifestEntry>('SELECT file_path AS path,sha256,bytes FROM version_files WHERE project_id=? AND version_num=?',[projectId,versionNum]);
+  return rows.map(row => ({...row,bytes:Number(row.bytes)})).sort((left,right) => compare(left.path,right.path));
+}
+
 function pageMap(snapshot: Snapshot | undefined, files: Map<string,FileManifestEntry>, digestOnly: boolean) {
   const pages = new Map<string,{fingerprint:string; title:string; requirementId?:string; requirementTitle?:string}>();
   if (!snapshot) return pages;
   const panorama = ensurePanorama(snapshot.panoramaJson,snapshot.entryFile || 'index.html');
   const requirements = new Map((panorama.requirements ?? []).flatMap(req => (req.pagePaths ?? []).map(name => [name,req] as const)));
-  const digest = parsed<PageDomDigest[]>(snapshot.domDigestJson,[]);
+  const digest = unpackJson<PageDomDigest[]>(snapshot.domDigestJson,[]);
   const items = digestOnly || digest.length ? digest : panorama.nodes.filter(node => node.path && (!node.id || node.id === node.path));
   for (const item of items) {
     const page: Partial<PageDomDigest> = item;
@@ -125,7 +130,7 @@ export function computeVersionDiff(current: Snapshot, parent?: Snapshot): Versio
   files.sort((left,right) => order[left.status]-order[right.status] || compare(left.path,right.path));
   result.filesTruncated = files.length > limit;
   if (result.filesTruncated) files.length = limit;
-  if (unavailable && (!parsed<PageDomDigest[]>(parent?.domDigestJson,[]).length || !parsed<PageDomDigest[]>(current.domDigestJson,[]).length)) return result;
+  if (unavailable && (!unpackJson<PageDomDigest[]>(parent?.domDigestJson,[]).length || !unpackJson<PageDomDigest[]>(current.domDigestJson,[]).length)) return result;
   const nextPages = pageMap(current,unavailable ? new Map() : now,unavailable), prevPages = pageMap(parent,before,unavailable);
   for (const name of [...new Set([...nextPages.keys(),...prevPages.keys()])].sort()) {
     const next = nextPages.get(name), prev = prevPages.get(name);
@@ -145,22 +150,27 @@ export function snapshot(row: Row): Snapshot {
 
 export async function ensureVersionManifestAndDiff(db: DbSession, projectId: string, row: Row, {persist = true} = {}): Promise<VersionDiffPayload> {
   const current = snapshot(row);
-  const cached = parsed<VersionDiffPayload | null>(row.diff_json,null);
+  const cached = unpackJson<VersionDiffPayload | null>(row.diff_json,null);
   if (current.isPurged || !current.storageDir || !fs.existsSync(current.storageDir)) {
     return cached ? {...cached,purged:true} : computeVersionDiff({...current,isPurged:true});
   }
-  if (cached && current.fileManifestJson && current.manifestSha256) return cached;
+  if (cached && current.parentVersionNum !== null && current.fileManifestJson && current.manifestSha256 && (!Object.hasOwn(row,'diff_summary_json') || row.diff_summary_json)) return cached;
   let stored = row.file_manifest_json;
   if (!completeEntries(stored) || !current.manifestSha256) {
-    const {allEntries,manifestSha256} = await buildFileManifest(current.storageDir);
+    const indexed = await indexedVersionFiles(db,projectId,current.versionNum);
+    const {allEntries,manifestSha256} = indexed.length ? {allEntries:indexed,manifestSha256:current.manifestSha256 || hash(JSON.stringify(indexed))} : await buildFileManifest(current.storageDir);
     current.manifestSha256 = manifestSha256;
     current.fileManifestJson = allEntries;
     stored = serializeManifest(allEntries);
   }
+  stored = packJson(stored);
   const parentRow = current.parentVersionNum && await db.get('SELECT * FROM project_versions WHERE project_id=? AND version_num=?',[projectId,current.parentVersionNum]);
   const parent = parentRow ? snapshot(parentRow) : undefined;
   if (parent && !completeEntries(parent.fileManifestJson) && !parent.isPurged && parent.storageDir && fs.existsSync(parent.storageDir)) {
-    try { parent.fileManifestJson = (await buildFileManifest(parent.storageDir)).allEntries; }
+    try {
+      const indexed = await indexedVersionFiles(db,projectId,parent.versionNum);
+      parent.fileManifestJson = indexed.length ? indexed : (await buildFileManifest(parent.storageDir)).allEntries;
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   const diff = computeVersionDiff(current,parent);
@@ -169,16 +179,21 @@ export async function ensureVersionManifestAndDiff(db: DbSession, projectId: str
     if (row.file_manifest_json !== stored || row.manifest_sha256 !== current.manifestSha256) await db.run('UPDATE project_versions SET file_manifest_json=?,manifest_sha256=? WHERE project_id=? AND version_num=?',[stored,current.manifestSha256,projectId,current.versionNum]);
     return diff;
   }
-  await db.run('UPDATE project_versions SET file_manifest_json=?,manifest_sha256=?,diff_json=?,parent_version_num=? WHERE project_id=? AND version_num=?',
-    [stored,current.manifestSha256,JSON.stringify(diff),current.parentVersionNum,projectId,current.versionNum]);
+  const packedDiff = current.parentVersionNum === null ? null : packJson(diff);
+  const hasSummary = Object.hasOwn(row,'diff_summary_json');
+  const summary = JSON.stringify(diff.summary);
+  if (row.file_manifest_json !== stored || row.manifest_sha256 !== current.manifestSha256 || row.diff_json !== packedDiff || (hasSummary && row.diff_summary_json !== summary)) {
+    await db.run(`UPDATE project_versions SET file_manifest_json=?,manifest_sha256=?,diff_json=?,parent_version_num=?${hasSummary ? ',diff_summary_json=?' : ''} WHERE project_id=? AND version_num=?`,
+      [stored,current.manifestSha256,packedDiff,current.parentVersionNum,...(hasSummary ? [summary] : []),projectId,current.versionNum]);
+  }
   return diff;
 }
 
-export const timelineColumns = 'version_num, original_filename, entry_file, file_count, size_bytes, created_at, commit_title, changelog, source_channel, parent_version_num, rollback_target_version, manifest_sha256, archive_sha256, diff_json, is_purged';
+export const timelineColumns = 'version_num, original_filename, entry_file, file_count, size_bytes, created_at, commit_title, changelog, source_channel, parent_version_num, rollback_target_version, manifest_sha256, archive_sha256, diff_summary_json, CASE WHEN diff_summary_json IS NULL THEN diff_json END AS diff_json, is_purged';
 export const fallbackTitle = (row: Row) => row.commit_title || row.changelog?.trim().split(/\r?\n/)[0]?.slice(0,120) || ((row.version_num ?? row.current_version) === 1 ? '首次发布' : `热更新 v${row.version_num ?? row.current_version ?? '?'}`);
 export function versionDetails(row: Row) {
-  const diff = parsed<VersionDiffPayload | null>(row.diff_json,null);
+  const summary = unpackJson<VersionDiffSummary | null>(row.diff_summary_json,null) ?? unpackJson<VersionDiffPayload | null>(row.diff_json,null)?.summary ?? null;
   return {versionNum:row.version_num,originalFilename:row.original_filename,entryFile:row.entry_file,fileCount:row.file_count,sizeBytes:row.size_bytes,createdAt:row.created_at,
     commitTitle:fallbackTitle(row),changelog:row.changelog || '',sourceChannel:(row.source_channel || 'web') as SourceChannel,parentVersionNum:row.parent_version_num ?? (row.version_num > 1 ? row.version_num-1 : null),
-    rollbackTargetVersion:row.rollback_target_version ?? null,shortSha:(row.manifest_sha256 || row.archive_sha256 || '').slice(0,7),diffSummary:diff?.summary ?? null,isPurged:Boolean(row.is_purged)};
+    rollbackTargetVersion:row.rollback_target_version ?? null,shortSha:(row.manifest_sha256 || row.archive_sha256 || '').slice(0,7),diffSummary:summary,isPurged:Boolean(row.is_purged)};
 }

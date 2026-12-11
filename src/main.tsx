@@ -110,7 +110,11 @@ function RootRouter() {
       </RootChunkErrorBoundary>
     );
   }
-  return <App />;
+  return (
+    <RootChunkErrorBoundary>
+      <App />
+    </RootChunkErrorBoundary>
+  );
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
